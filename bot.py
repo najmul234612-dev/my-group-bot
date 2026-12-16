@@ -10,6 +10,7 @@ import os
 import re
 import html
 import time
+import asyncio
 import logging
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
@@ -20,6 +21,7 @@ from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
     MessageHandler,
+    ChatMemberHandler,
     ContextTypes,
     filters,
 )
@@ -37,6 +39,20 @@ ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "YOUR_USERNAME")
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0") or 0)
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "")  # যেমন: https://telegram-group-bot-xxxx.onrender.com
 PORT = int(os.environ.get("PORT", "10000"))
+
+# ব্রডকাস্টের জন্য গ্রুপের তালিকা।
+# বট যেসব গ্রুপে আছে সেগুলো নিজে মনে রাখবে; তবে Render রিস্টার্ট হলে
+# তালিকা মুছে যাবে। স্থায়ী করতে Render-এ GROUP_IDS হিসেবে কমা দিয়ে
+# গ্রুপের ID বসিয়ে রাখতে পারো, যেমন: -1001234567890,-1009876543210
+# গ্রুপের ID জানতে বটকে প্রাইভেটে /groups পাঠাও।
+known_groups: set[int] = set()
+for _gid in os.environ.get("GROUP_IDS", "").split(","):
+    _gid = _gid.strip()
+    if _gid:
+        try:
+            known_groups.add(int(_gid))
+        except ValueError:
+            pass
 
 # লিংক ধরার প্যাটার্ন
 LINK_RE = re.compile(r"(https?://|www\.|t\.me/|telegram\.me/)", re.IGNORECASE)
@@ -78,6 +94,13 @@ WELCOME_TEXT = """👋 স্বাগতম {name}!
 
 BUY_TEXT = "🛒 গ্রুপ কিনতে মেসেজ করুন @{admin}"
 
+# ওয়েলকাম মেসেজ কত সেকেন্ড পর নিজে মুছে যাবে (গ্রুপ পরিষ্কার রাখতে)
+WELCOME_DELETE_AFTER = 120  # ২ মিনিট
+
+# প্রতিটা গ্রুপের শেষ ওয়েলকাম মেসেজ — নতুন জন এলে আগেরটা মুছে যাবে,
+# যাতে গ্রুপে একসাথে একটার বেশি ওয়েলকাম মেসেজ না থাকে
+last_welcome: dict[int, object] = {}
+
 
 async def is_admin(update: Update, user_id: int) -> bool:
     """ইউজার গ্রুপের অ্যাডমিন কি না দেখো।"""
@@ -104,17 +127,22 @@ async def give_warning(update: Update, context: ContextTypes.DEFAULT_TYPE, user_
                 until_date=datetime.now(timezone.utc) + timedelta(hours=1),
             )
             warnings[user_id] = 0
-            await update.effective_message.reply_text(
-                f"⛔ {name}, ৩ বার ওয়ার্নিং পেয়েছো — ১ ঘণ্টার জন্য মিউট করা হলো।"
+            # reply নয়, সরাসরি মেসেজ — মূল মেসেজটা মুছে ফেলা হয়ে থাকতে পারে,
+            # মুছে ফেলা মেসেজে reply দিলে Telegram পাঠাতে দেয় না
+            await context.bot.send_message(
+                chat_id=update.effective_chat.id,
+                text=f"⛔ {name}, ৩ বার ওয়ার্নিং পেয়েছো — ১ ঘণ্টার জন্য মিউট করা হলো।",
             )
         except Exception as e:
             logger.warning("mute failed: %s", e)
-            await update.effective_message.reply_text(
-                f"⚠️ {name}, ৩ বার ওয়ার্নিং! বটকে অ্যাডমিন বানাও, নাহলে মিউট করতে পারবে না।"
+            await context.bot.send_message(
+                chat_id=update.effective_chat.id,
+                text=f"⚠️ {name}, ৩ বার ওয়ার্নিং! বটকে অ্যাডমিন বানাও, নাহলে মিউট করতে পারবে না।",
             )
     else:
-        await update.effective_message.reply_text(
-            f"⚠️ {name}, {reason} — ওয়ার্নিং {count}/3"
+        await context.bot.send_message(
+            chat_id=update.effective_chat.id,
+            text=f"⚠️ {name}, {reason} — ওয়ার্নিং {count}/3",
         )
 
 
@@ -241,7 +269,106 @@ async def unban_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("আনব্যান করা গেল না — বটের Ban Users পারমিশন আছে কিনা দেখো।")
 
 
+# ---------- ব্রডকাস্ট (শুধু বটের মালিক) ----------
+
+def is_owner(update: Update) -> bool:
+    """বটের মালিক কি না — ADMIN_ID অথবা ADMIN_USERNAME মিললেই হবে।"""
+    user = update.effective_user
+    if not user:
+        return False
+    if ADMIN_ID and user.id == ADMIN_ID:
+        return True
+    return bool(user.username) and user.username.lower() == ADMIN_USERNAME.lower()
+
+
+async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """মালিক প্রাইভেটে /broadcast লিখলে সব গ্রুপে মেসেজ যাবে।
+
+    ব্যবহার:
+    /broadcast তোমার লেখা        — লেখা সব গ্রুপে যাবে
+    ছবি/ভিডিও/মেসেজে রিপ্লাই দিয়ে /broadcast — ওই মেসেজটাই সব গ্রুপে যাবে
+    """
+    if not is_owner(update):
+        await update.message.reply_text("শুধু বটের মালিক /broadcast ব্যবহার করতে পারবে।")
+        return
+    if not known_groups:
+        await update.message.reply_text(
+            "এখনো কোনো গ্রুপের তালিকা নেই। বটকে গ্রুপে অ্যাডমিন করে "
+            "গ্রুপে একটা মেসেজ দাও, অথবা Render-এ GROUP_IDS বসাও।"
+        )
+        return
+
+    reply = update.message.reply_to_message
+    text = " ".join(context.args) if context.args else ""
+    if not reply and not text:
+        await update.message.reply_text(
+            "ব্যবহার:\n"
+            "/broadcast তোমার লেখা — লেখাটা সব গ্রুপে যাবে\n"
+            "অথবা ছবি/ভিডিও/মেসেজে রিপ্লাই দিয়ে /broadcast লেখো"
+        )
+        return
+
+    sent = failed = 0
+    for gid in list(known_groups):
+        try:
+            if reply:
+                await context.bot.copy_message(
+                    chat_id=gid,
+                    from_chat_id=reply.chat_id,
+                    message_id=reply.message_id,
+                )
+            else:
+                await context.bot.send_message(chat_id=gid, text=text)
+            sent += 1
+        except Exception as e:
+            logger.warning("broadcast to %s failed: %s", gid, e)
+            failed += 1
+        await asyncio.sleep(0.1)  # Telegram-এর সীমা এড়াতে ধীরে পাঠাও
+
+    await update.message.reply_text(
+        f"📢 ব্রডকাস্ট শেষ: {sent}টা গ্রুপে গেছে"
+        + (f", {failed}টা গ্রুপে যায়নি (বট হয়তো ওখানে নেই/অ্যাডমিন না)" if failed else "")
+        + "।"
+    )
+
+
+async def groups_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """মালিককে জানা গ্রুপগুলোর তালিকা দেখাও।"""
+    if not is_owner(update):
+        await update.message.reply_text("শুধু বটের মালিক /groups ব্যবহার করতে পারবে।")
+        return
+    if not known_groups:
+        await update.message.reply_text("এখনো কোনো গ্রুপ জানা নেই।")
+        return
+    lines = "\n".join(str(g) for g in sorted(known_groups))
+    await update.message.reply_text(
+        f"বট মোট {len(known_groups)}টা গ্রুপে আছে:\n{lines}\n\n"
+        "স্থায়ী করতে Render-এ GROUP_IDS হিসেবে এই ID-গুলো কমা দিয়ে বসিয়ে রাখো।"
+    )
+
+
+async def track_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """বটকে গ্রুপে যোগ/অ্যাডমিন/বের করলে গ্রুপের তালিকা হালনাগাদ করো।"""
+    chat = update.effective_chat
+    if not chat or chat.type not in ("group", "supergroup"):
+        return
+    status = update.my_chat_member.new_chat_member.status
+    if status in ("member", "administrator", "creator"):
+        known_groups.add(chat.id)
+    elif status in ("left", "kicked"):
+        known_groups.discard(chat.id)
+
+
 # ---------- গ্রুপ মেসেজ ----------
+
+async def _delete_later(message, delay: int):
+    """কিছুক্ষণ অপেক্ষা করে মেসেজটা মুছে দাও।"""
+    await asyncio.sleep(delay)
+    try:
+        await message.delete()
+    except Exception:
+        pass  # আগেই মুছে গেলে বা পারমিশন না থাকলে চুপ থাকো
+
 
 async def welcome(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """নতুন মেম্বার জয়েন করলে মেনশন দিয়ে স্বাগতম মেসেজ।"""
@@ -251,10 +378,21 @@ async def welcome(update: Update, context: ContextTypes.DEFAULT_TYPE):
         name = html.escape(member.first_name or "বন্ধু")
         # মেনশন: নামে চাপ দিলে ওই মেম্বারের প্রোফাইল খুলবে, নোটিফিকেশনও যাবে
         mention = f'<a href="tg://user?id={member.id}">{name}</a>'
-        await update.message.reply_text(
+        sent = await update.message.reply_text(
             WELCOME_TEXT.format(name=mention, admin=ADMIN_USERNAME),
             parse_mode=ParseMode.HTML,
         )
+        # আগের ওয়েলকাম মেসেজ থাকলে মুছে দাও — শুধু নতুন জনেরটাই থাকবে
+        chat_id = update.effective_chat.id
+        prev = last_welcome.get(chat_id)
+        if prev is not None:
+            try:
+                await prev.delete()
+            except Exception:
+                pass
+        last_welcome[chat_id] = sent
+        # ২ মিনিট পর ওয়েলকাম মেসেজ নিজে মুছে যাবে
+        asyncio.create_task(_delete_later(sent, WELCOME_DELETE_AFTER))
 
 
 async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -264,6 +402,7 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if msg.chat.type not in ("group", "supergroup"):
         return
+    known_groups.add(msg.chat.id)  # ব্রডকাস্টের তালিকার জন্য মনে রাখো
 
     user = msg.from_user
     text = msg.text or msg.caption or ""
@@ -320,11 +459,18 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if now_ts >= link_notice_until.get(user.id, 0):
                 link_notice_until[user.id] = now_ts + 60
                 mins = int(wait // 60) + 1
-                name = user.first_name or "বন্ধু"
-                await msg.reply_text(
-                    f"⏳ {name}, ৩০ মিনিটে একবারই লিংক দেওয়া যাবে। "
-                    f"আর প্রায় {mins} মিনিট পর আবার লিংক দিতে পারবে। "
-                    f"সাধারণ মেসেজ যত খুশি দাও, তাতে বাধা নেই।"
+                name = html.escape(user.first_name or "বন্ধু")
+                mention = f'<a href="tg://user?id={user.id}">{name}</a>'
+                # reply নয়, সরাসরি মেসেজ — লিংকের মেসেজটা মুছে ফেলা হয়েছে,
+                # মুছে ফেলা মেসেজে reply দিলে Telegram পাঠাতে দেয় না
+                await context.bot.send_message(
+                    chat_id=msg.chat.id,
+                    text=(
+                        f"⏳ {mention}, ৩০ মিনিটে একবারই লিংক দেওয়া যাবে। "
+                        f"আর প্রায় {mins} মিনিট পর আবার লিংক দিতে পারবে। "
+                        f"সাধারণ মেসেজ যত খুশি দাও, তাতে বাধা নেই।"
+                    ),
+                    parse_mode=ParseMode.HTML,
                 )
             return
         last_link_time[user.id] = now_ts
@@ -345,6 +491,9 @@ def main():
     app.add_handler(CommandHandler("unmute", unmute_cmd))
     app.add_handler(CommandHandler("ban", ban_cmd))
     app.add_handler(CommandHandler("unban", unban_cmd))
+    app.add_handler(CommandHandler("broadcast", broadcast_cmd))
+    app.add_handler(CommandHandler("groups", groups_cmd))
+    app.add_handler(ChatMemberHandler(track_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, welcome))
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, check_message))
 
