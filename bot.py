@@ -101,6 +101,57 @@ WELCOME_DELETE_AFTER = 120  # ২ মিনিট
 # যাতে গ্রুপে একসাথে একটার বেশি ওয়েলকাম মেসেজ না থাকে
 last_welcome: dict[int, object] = {}
 
+# ---------- হিসাব (stats) ----------
+# প্রতিদিনের হিসাব মেমোরিতে থাকে; দিন বদলালে আগের দিনের রিপোর্ট
+# মালিককে প্রাইভেটে পাঠিয়ে নতুন দিনের হিসাব শুরু হয়।
+# Render রিস্টার্ট হলে হিসাব নতুন করে শুরু হবে — তাই প্রতিদিনের রিপোর্টই
+# মাসের হিসাবের ভরসা। মালিক বটকে একবার /stats পাঠালেই বট তাকে চিনে রাখবে।
+DHAKA = timezone(timedelta(hours=6))
+owner_chat_id: int = 0
+
+
+def _today() -> str:
+    return datetime.now(DHAKA).strftime("%Y-%m-%d")
+
+
+stats = {
+    "date": _today(),
+    "joins": 0,
+    "active_users": set(),
+    "messages": 0,
+    "links_deleted": 0,
+    "warnings": 0,
+}
+
+
+def _stats_text(title: str) -> str:
+    return (
+        f"📊 {title} ({stats['date']})\n"
+        f"👋 নতুন মেম্বার: {stats['joins']} জন\n"
+        f"🙋 সক্রিয় ইউজার: {len(stats['active_users'])} জন\n"
+        f"💬 মোট মেসেজ: {stats['messages']}টা\n"
+        f"🔗 লিংক ডিলিট: {stats['links_deleted']}টা\n"
+        f"⚠️ ওয়ার্নিং: {stats['warnings']}টা"
+    )
+
+
+async def _rollover(context: ContextTypes.DEFAULT_TYPE):
+    """দিন বদলে গেলে আগের দিনের রিপোর্ট মালিককে পাঠিয়ে হিসাব রিসেট করো।"""
+    if stats["date"] == _today():
+        return
+    if owner_chat_id:
+        try:
+            await context.bot.send_message(
+                chat_id=owner_chat_id,
+                text=_stats_text("গতকালের হিসাব"),
+            )
+        except Exception as e:
+            logger.warning("daily report failed: %s", e)
+    stats.update(
+        date=_today(), joins=0, active_users=set(),
+        messages=0, links_deleted=0, warnings=0,
+    )
+
 
 async def is_admin(update: Update, user_id: int) -> bool:
     """ইউজার গ্রুপের অ্যাডমিন কি না দেখো।"""
@@ -115,6 +166,7 @@ async def is_admin(update: Update, user_id: int) -> bool:
 
 async def give_warning(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: int, reason: str):
     """ওয়ার্নিং দাও; ৩ বার হলে ১ ঘণ্টা মিউট করো।"""
+    stats["warnings"] += 1
     warnings[user_id] = warnings.get(user_id, 0) + 1
     count = warnings[user_id]
     name = update.effective_user.first_name or "বন্ধু"
@@ -291,6 +343,9 @@ async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         await update.message.reply_text("শুধু বটের মালিক /broadcast ব্যবহার করতে পারবে।")
         return
+    global owner_chat_id
+    if update.effective_chat.type == "private":
+        owner_chat_id = update.effective_chat.id
     if not known_groups:
         await update.message.reply_text(
             "এখনো কোনো গ্রুপের তালিকা নেই। বটকে গ্রুপে অ্যাডমিন করে "
@@ -332,11 +387,29 @@ async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """মালিক /stats পাঠালে আজকের হিসাব দেখাও; মালিককে চিনেও রাখো।"""
+    global owner_chat_id
+    if not is_owner(update):
+        await update.message.reply_text("শুধু বটের মালিক /stats ব্যবহার করতে পারবে।")
+        return
+    owner_chat_id = update.effective_chat.id
+    await _rollover(context)
+    await update.message.reply_text(
+        _stats_text("আজকের হিসাব")
+        + "\n\nপ্রতিদিনের হিসাব দিন বদলালে তোমাকে পাঠিয়ে দেবো — "
+        "মাস শেষে যোগ করলেই মান্থলি হিসাব পেয়ে যাবে।"
+    )
+
+
 async def groups_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """মালিককে জানা গ্রুপগুলোর তালিকা দেখাও।"""
     if not is_owner(update):
         await update.message.reply_text("শুধু বটের মালিক /groups ব্যবহার করতে পারবে।")
         return
+    global owner_chat_id
+    if update.effective_chat.type == "private":
+        owner_chat_id = update.effective_chat.id
     if not known_groups:
         await update.message.reply_text("এখনো কোনো গ্রুপ জানা নেই।")
         return
@@ -372,9 +445,11 @@ async def _delete_later(message, delay: int):
 
 async def welcome(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """নতুন মেম্বার জয়েন করলে মেনশন দিয়ে স্বাগতম মেসেজ।"""
+    await _rollover(context)
     for member in update.message.new_chat_members:
         if member.is_bot:
             continue
+        stats["joins"] += 1
         name = html.escape(member.first_name or "বন্ধু")
         # মেনশন: নামে চাপ দিলে ওই মেম্বারের প্রোফাইল খুলবে, নোটিফিকেশনও যাবে
         mention = f'<a href="tg://user?id={member.id}">{name}</a>'
@@ -403,6 +478,9 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if msg.chat.type not in ("group", "supergroup"):
         return
     known_groups.add(msg.chat.id)  # ব্রডকাস্টের তালিকার জন্য মনে রাখো
+    await _rollover(context)
+    stats["messages"] += 1
+    stats["active_users"].add(msg.from_user.id)
 
     user = msg.from_user
     text = msg.text or msg.caption or ""
@@ -452,6 +530,7 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if wait > 0:
             try:
                 await msg.delete()
+                stats["links_deleted"] += 1
             except Exception as e:
                 logger.warning("delete failed: %s", e)
                 return
@@ -493,6 +572,7 @@ def main():
     app.add_handler(CommandHandler("unban", unban_cmd))
     app.add_handler(CommandHandler("broadcast", broadcast_cmd))
     app.add_handler(CommandHandler("groups", groups_cmd))
+    app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(ChatMemberHandler(track_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, welcome))
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, check_message))
