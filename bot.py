@@ -15,7 +15,7 @@ import logging
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 
-from telegram import Update, ChatPermissions
+from telegram import Update, ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
 from telegram.ext import (
     ApplicationBuilder,
@@ -46,6 +46,33 @@ PORT = int(os.environ.get("PORT", "10000"))
 # গ্রুপের ID বসিয়ে রাখতে পারো, যেমন: -1001234567890,-1009876543210
 # গ্রুপের ID জানতে বটকে প্রাইভেটে /groups পাঠাও।
 known_groups: set[int] = set()
+
+# ফোর্স জয়েন: মেসেজ করতে হলে এই চ্যানেল/গ্রুপে জয়েন থাকতে হবে।
+# Render-এ FORCE_JOIN হিসেবে কমা দিয়ে বসাবে, যেমন: @mychannel,@mygroup
+# বটকে ওই চ্যানেল/গ্রুপে অ্যাডমিন বানাতে হবে, নাহলে যাচাই করা যাবে না।
+FORCE_JOIN = [c.strip() for c in os.environ.get("FORCE_JOIN", "").split(",") if c.strip()]
+_join_cache: dict[tuple, tuple] = {}
+force_join_notice_until: dict[int, float] = {}
+
+
+async def _is_member_of(context: ContextTypes.DEFAULT_TYPE, chat_ref: str, user_id: int) -> bool:
+    """ইউজার ওই চ্যানেল/গ্রুপের মেম্বার কি না (৫ মিনিট ক্যাশে থাকে)।"""
+    key = (chat_ref, user_id)
+    cached = _join_cache.get(key)
+    now = time.time()
+    if cached and cached[1] > now:
+        return cached[0]
+    try:
+        member = await context.bot.get_chat_member(chat_ref, user_id)
+        ok = member.status in ("member", "administrator", "creator") or (
+            member.status == "restricted" and getattr(member, "is_member", False)
+        )
+    except Exception as e:
+        # বট ওই চ্যানেলে অ্যাডমিন না হলে যাচাই হবে না — তখন মেসেজ মুছবে না
+        logger.warning("force join check failed for %s: %s", chat_ref, e)
+        return True
+    _join_cache[key] = (ok, now + (300 if ok else 60))
+    return ok
 for _gid in os.environ.get("GROUP_IDS", "").split(","):
     _gid = _gid.strip()
     if _gid:
@@ -93,8 +120,10 @@ WELCOME_TEXT = """👋 স্বাগতম {name}!
 
 📌 গ্রুপের নিয়ম:
 1️⃣ লিংক ৩০ মিনিটে একবারই দেওয়া যাবে
-2️⃣ গালি বা খারাপ ভাষা ব্যবহার করবে না
-3️⃣ স্প্যাম করলে ৩ বার ওয়ার্নিং, তারপর মিউট
+2️⃣ ফরোয়ার্ড মেসেজ দেওয়া যাবে না (শুধু অ্যাডমিনরা পারবে)
+3️⃣ ২০০ অক্ষরের বেশি লম্বা মেসেজ দেওয়া যাবে না
+4️⃣ ১ ঘণ্টার মধ্যে একই মেসেজ বার বার দেওয়া যাবে না
+5️⃣ গালি বা স্প্যাম করলে ৩ বার ওয়ার্নিং, তারপর ১ ঘণ্টা মিউট
 
 🛒 গ্রুপ কিনতে মেসেজ করুন @{admin}"""
 
@@ -240,6 +269,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "আমাকে গ্রুপে অ্যাডমিন বানালে আমি:\n"
         "✅ নতুন মেম্বারকে স্বাগতম জানাবো\n"
         "🔗 লিংক ৩০ মিনিটে একবার — বেশি দিলে মুছে দেবো\n"
+        "↪️ ফরোয়ার্ড মেসেজ মুছে দেবো (শুধু অ্যাডমিনরা পারবে)\n"
+        "📏 ২০০ অক্ষরের বেশি লম্বা মেসেজ মুছে দেবো\n"
+        "🔁 ১ ঘণ্টার মধ্যে একই মেসেজ বার বার দিলে মুছে ওয়ার্নিং দেবো\n"
         "🚫 স্প্যাম/গালির মেসেজ মুছে দেবো\n"
         "⚠️ ৩ বার ওয়ার্নিং দিলে মিউট করবো\n\n"
         f"🛒 গ্রুপ কিনতে মেসেজ করুন @{ADMIN_USERNAME}\n\n"
@@ -252,8 +284,10 @@ async def rules(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "📌 গ্রুপের নিয়ম:\n"
         "1️⃣ লিংক ৩০ মিনিটে একবারই দেওয়া যাবে (সাধারণ মেসেজ যত খুশি)\n"
-        "2️⃣ গালি বা খারাপ ভাষা ব্যবহার করবে না\n"
-        "3️⃣ স্প্যাম করলে ৩ বার ওয়ার্নিং, তারপর ১ ঘণ্টা মিউট\n\n"
+        "2️⃣ ফরোয়ার্ড মেসেজ দেওয়া যাবে না (শুধু অ্যাডমিনরা পারবে)\n"
+        "3️⃣ ২০০ অক্ষরের বেশি লম্বা মেসেজ দেওয়া যাবে না\n"
+        "4️⃣ ১ ঘণ্টার মধ্যে একই মেসেজ বার বার দেওয়া যাবে না\n"
+        "5️⃣ গালি বা স্প্যাম করলে ৩ বার ওয়ার্নিং, তারপর ১ ঘণ্টা মিউট\n\n"
         f"🛒 গ্রুপ কিনতে মেসেজ করুন @{ADMIN_USERNAME}"
     )
 
@@ -489,10 +523,37 @@ async def _delete_later(message, delay: int):
 
 
 async def welcome(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """নতুন মেম্বার জয়েন করলে মেনশন দিয়ে স্বাগতম মেসেজ।"""
+    """নতুন মেম্বার জয়েন করলে মেনশন দিয়ে স্বাগতম মেসেজ।
+
+    অ্যাডমিন ছাড়া কেউ বট যোগ করলে সেই বটটা সাথে সাথে সরিয়ে দেওয়া হবে।
+    """
     await _rollover(context)
+    adder = update.message.from_user
     for member in update.message.new_chat_members:
         if member.is_bot:
+            # নিজেকে কখনো সরাবে না; অ্যাডমিন যোগ করলে থাকতে পারবে
+            if member.id == context.bot.id:
+                continue
+            if adder and await is_admin(update, adder.id):
+                continue
+            try:
+                await update.effective_chat.ban_member(member.id)
+                await update.effective_chat.unban_member(
+                    member.id, only_if_banned=True
+                )
+            except Exception as e:
+                logger.warning("bot kick failed: %s", e)
+                continue
+            if adder:
+                name = html.escape(adder.first_name or "বন্ধু")
+                mention = f'<a href="tg://user?id={adder.id}">{name}</a>'
+                await _send_notice(
+                    context,
+                    update.effective_chat.id,
+                    f"🤖 {mention}, অ্যাডমিন ছাড়া গ্রুপে বট যোগ করা যাবে না। "
+                    f"বটটা সরিয়ে দেওয়া হলো।",
+                    parse_mode=ParseMode.HTML,
+                )
             continue
         stats["joins"] += 1
         name = html.escape(member.first_name or "বন্ধু")
@@ -535,6 +596,42 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # অ্যাডমিনদের মেসেজে হাত দেবে না
     if await is_admin(update, user.id):
         return
+
+    # ফোর্স জয়েন: চ্যানেল/গ্রুপে জয়েন না থাকলে মেসেজ ডিলিট
+    if FORCE_JOIN:
+        missing = []
+        for ref in FORCE_JOIN:
+            if not await _is_member_of(context, ref, user.id):
+                missing.append(ref)
+        if missing:
+            try:
+                await msg.delete()
+            except Exception as e:
+                logger.warning("force join delete failed: %s", e)
+                return
+            now_ts = time.time()
+            if now_ts >= force_join_notice_until.get(user.id, 0):
+                force_join_notice_until[user.id] = now_ts + 60
+                name = html.escape(user.first_name or "বন্ধু")
+                mention = f'<a href="tg://user?id={user.id}">{name}</a>'
+                buttons = [
+                    [InlineKeyboardButton(
+                        f"👉 {ref} এ জয়েন করুন",
+                        url=f"https://t.me/{ref.lstrip('@')}",
+                    )]
+                    for ref in missing if ref.startswith("@")
+                ]
+                sent = await context.bot.send_message(
+                    chat_id=msg.chat.id,
+                    text=(
+                        f"🔒 {mention}, মেসেজ করতে হলে চ্যানেল ও গ্রুপে "
+                        f"জয়েন করুন। জয়েন করে আবার মেসেজ দিন।"
+                    ),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
+                )
+                asyncio.create_task(_delete_later(sent, NOTICE_DELETE_AFTER))
+            return
 
     # ফরোয়ার্ড মেসেজ: শুধু অ্যাডমিনরা ফরোয়ার্ড করতে পারবে,
     # সাধারণ মেম্বারের ফরোয়ার্ড করা মেসেজ মুছে যাবে
@@ -627,11 +724,7 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not text:
         return
 
-    # ১. গ্রুপ কিনতে চাইলে উত্তর দাও
     low = text.lower()
-    if any(w in text for w in BUY_WORDS) or any(w in low for w in ["buy", "price"]):
-        await msg.reply_text(BUY_TEXT.format(admin=ADMIN_USERNAME))
-        return
 
     # ২. খারাপ শব্দ থাকলে মুছে ওয়ার্নিং দাও
     if any(w in low for w in BAD_WORDS):
@@ -645,7 +738,11 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # ৩. লিংক: ৩০ মিনিটে একবার চলবে, তার আগে আবার দিলে মুছে জানিয়ে দাও
     #    (সাধারণ মেসেজে এই নিয়ম নেই)
-    if LINK_RE.search(text):
+    entities = list(msg.entities or []) + list(msg.caption_entities or [])
+    has_link = bool(LINK_RE.search(text)) or any(
+        e.type in ("url", "text_link") for e in entities
+    )
+    if has_link:
         now_ts = time.time()
         last = last_link_time.get(user.id, 0)
         wait = LINK_COOLDOWN - (now_ts - last)
@@ -674,6 +771,12 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
             return
         last_link_time[user.id] = now_ts
+        return
+
+    # গ্রুপ কিনতে চাইলে উত্তর দাও — সবার শেষে, যাতে "buy/price" লিখে
+    # কেউ লিংক বা গালির নিয়ম এড়াতে না পারে
+    if any(w in text for w in BUY_WORDS) or any(w in low for w in ["buy", "price"]):
+        await msg.reply_text(BUY_TEXT.format(admin=ADMIN_USERNAME))
         return
 
 
