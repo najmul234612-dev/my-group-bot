@@ -52,7 +52,9 @@ known_groups: set[int] = set()
 # বটকে ওই চ্যানেল/গ্রুপে অ্যাডমিন বানাতে হবে, নাহলে যাচাই করা যাবে না।
 FORCE_JOIN = [c.strip() for c in os.environ.get("FORCE_JOIN", "").split(",") if c.strip()]
 _join_cache: dict[tuple, tuple] = {}
-force_join_notice_until: dict[int, float] = {}
+# গ্রুপে একবারে শুধু একটা ফোর্স-জয়েন নোটিশ থাকবে (ওয়েলকামের মতো):
+# chat_id -> (নোটিশ মেসেজ, কার জন্য, কখন পাঠানো)
+last_force_notice: dict[int, tuple] = {}
 
 
 async def _is_member_of(context: ContextTypes.DEFAULT_TYPE, chat_ref: str, user_id: int) -> bool:
@@ -71,7 +73,10 @@ async def _is_member_of(context: ContextTypes.DEFAULT_TYPE, chat_ref: str, user_
         # বট ওই চ্যানেলে অ্যাডমিন না হলে যাচাই হবে না — তখন মেসেজ মুছবে না
         logger.warning("force join check failed for %s: %s", chat_ref, e)
         return True
-    _join_cache[key] = (ok, now + (300 if ok else 60))
+    # জয়েন থাকলে ৫ মিনিট ক্যাশ; জয়েন না থাকলে ক্যাশ নয় — নাহলে জয়েন
+    # করার পরও কিছুক্ষণ মেসেজ মুছে যেত, মনে হতো ফোর্স জয়েন কাজ করছে না
+    if ok:
+        _join_cache[key] = (ok, now + 300)
     return ok
 for _gid in os.environ.get("GROUP_IDS", "").split(","):
     _gid = _gid.strip()
@@ -116,16 +121,37 @@ long_notice_until: dict[int, float] = {}
 # (অ্যাডমিনদের জন্য এই নিয়ম নেই)
 MAX_MESSAGE_LENGTH = 200
 
-WELCOME_TEXT = """👋 স্বাগতম {name}!
+def _rules_lines() -> list[str]:
+    """নিয়মের তালিকা — ফোর্স জয়েন চালু থাকলে সেই নিয়মটাও আসবে।"""
+    lines = []
+    if FORCE_JOIN:
+        lines.append(
+            "মেসেজ করতে হলে আগে জয়েন করতে হবে: " + ", ".join(FORCE_JOIN)
+        )
+    lines += [
+        "লিংক ৩০ মিনিটে একবারই দেওয়া যাবে",
+        "ফরোয়ার্ড মেসেজ দেওয়া যাবে না (শুধু অ্যাডমিনরা পারবে)",
+        "২০০ অক্ষরের বেশি লম্বা মেসেজ দেওয়া যাবে না",
+        "১ ঘণ্টার মধ্যে একই মেসেজ বার বার দেওয়া যাবে না",
+        "অ্যাডমিন ছাড়া গ্রুপে বট যোগ করা যাবে না",
+        "গালি বা স্প্যাম করলে ৩ বার ওয়ার্নিং, তারপর ১ ঘণ্টা মিউট",
+    ]
+    return lines
 
-📌 গ্রুপের নিয়ম:
-1️⃣ লিংক ৩০ মিনিটে একবারই দেওয়া যাবে
-2️⃣ ফরোয়ার্ড মেসেজ দেওয়া যাবে না (শুধু অ্যাডমিনরা পারবে)
-3️⃣ ২০০ অক্ষরের বেশি লম্বা মেসেজ দেওয়া যাবে না
-4️⃣ ১ ঘণ্টার মধ্যে একই মেসেজ বার বার দেওয়া যাবে না
-5️⃣ গালি বা স্প্যাম করলে ৩ বার ওয়ার্নিং, তারপর ১ ঘণ্টা মিউট
 
-🛒 গ্রুপ কিনতে মেসেজ করুন @{admin}"""
+def _numbered_rules() -> str:
+    marks = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣"]
+    return "\n".join(
+        f"{marks[i]} {line}" for i, line in enumerate(_rules_lines())
+    )
+
+
+def _welcome_text(name: str) -> str:
+    return (
+        f"👋 স্বাগতম {name}!\n\n"
+        f"📌 গ্রুপের নিয়ম:\n{_numbered_rules()}\n\n"
+        f"🛒 গ্রুপ কিনতে মেসেজ করুন @{ADMIN_USERNAME}"
+    )
 
 BUY_TEXT = "🛒 গ্রুপ কিনতে মেসেজ করুন @{admin}"
 
@@ -168,6 +194,7 @@ stats = {
     "links_deleted": 0,
     "forwards_deleted": 0,
     "long_deleted": 0,
+    "force_join_deleted": 0,
     "warnings": 0,
 }
 
@@ -181,6 +208,7 @@ def _stats_text(title: str) -> str:
         f"🔗 লিংক ডিলিট: {stats['links_deleted']}টা\n"
         f"↪️ ফরোয়ার্ড ডিলিট: {stats['forwards_deleted']}টা\n"
         f"📏 লম্বা মেসেজ ডিলিট: {stats['long_deleted']}টা\n"
+        f"🔒 ফোর্স জয়েন ডিলিট: {stats['force_join_deleted']}টা\n"
         f"⚠️ ওয়ার্নিং: {stats['warnings']}টা"
     )
 
@@ -199,7 +227,8 @@ async def _rollover(context: ContextTypes.DEFAULT_TYPE):
             logger.warning("daily report failed: %s", e)
     stats.update(
         date=_today(), joins=0, active_users=set(),
-        messages=0, links_deleted=0, forwards_deleted=0, long_deleted=0, warnings=0,
+        messages=0, links_deleted=0, forwards_deleted=0, long_deleted=0,
+        force_join_deleted=0, warnings=0,
     )
 
 
@@ -272,6 +301,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "↪️ ফরোয়ার্ড মেসেজ মুছে দেবো (শুধু অ্যাডমিনরা পারবে)\n"
         "📏 ২০০ অক্ষরের বেশি লম্বা মেসেজ মুছে দেবো\n"
         "🔁 ১ ঘণ্টার মধ্যে একই মেসেজ বার বার দিলে মুছে ওয়ার্নিং দেবো\n"
+        + (
+            "🔒 চ্যানেল/গ্রুপে জয়েন না থাকলে মেসেজ মুছে দেবো ("
+            + ", ".join(FORCE_JOIN) + ")\n"
+            if FORCE_JOIN else ""
+        )
+        + "🤖 অ্যাডমিন ছাড়া কেউ বট যোগ করলে সরিয়ে দেবো\n"
         "🚫 স্প্যাম/গালির মেসেজ মুছে দেবো\n"
         "⚠️ ৩ বার ওয়ার্নিং দিলে মিউট করবো\n\n"
         f"🛒 গ্রুপ কিনতে মেসেজ করুন @{ADMIN_USERNAME}\n\n"
@@ -282,12 +317,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def rules(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "📌 গ্রুপের নিয়ম:\n"
-        "1️⃣ লিংক ৩০ মিনিটে একবারই দেওয়া যাবে (সাধারণ মেসেজ যত খুশি)\n"
-        "2️⃣ ফরোয়ার্ড মেসেজ দেওয়া যাবে না (শুধু অ্যাডমিনরা পারবে)\n"
-        "3️⃣ ২০০ অক্ষরের বেশি লম্বা মেসেজ দেওয়া যাবে না\n"
-        "4️⃣ ১ ঘণ্টার মধ্যে একই মেসেজ বার বার দেওয়া যাবে না\n"
-        "5️⃣ গালি বা স্প্যাম করলে ৩ বার ওয়ার্নিং, তারপর ১ ঘণ্টা মিউট\n\n"
+        f"📌 গ্রুপের নিয়ম:\n{_numbered_rules()}\n\n"
         f"🛒 গ্রুপ কিনতে মেসেজ করুন @{ADMIN_USERNAME}"
     )
 
@@ -468,6 +498,8 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _rollover(context)
     text = (
         _stats_text("আজকের হিসাব")
+        + "\n\n🔒 ফোর্স জয়েন: "
+        + (", ".join(FORCE_JOIN) if FORCE_JOIN else "বন্ধ (FORCE_JOIN বসানো নেই)")
         + "\n\nপ্রতিদিনের হিসাব দিন বদলালে তোমাকে পাঠিয়ে দেবো — "
         "মাস শেষে যোগ করলেই মান্থলি হিসাব পেয়ে যাবে।"
     )
@@ -560,7 +592,7 @@ async def welcome(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # মেনশন: নামে চাপ দিলে ওই মেম্বারের প্রোফাইল খুলবে, নোটিফিকেশনও যাবে
         mention = f'<a href="tg://user?id={member.id}">{name}</a>'
         sent = await update.message.reply_text(
-            WELCOME_TEXT.format(name=mention, admin=ADMIN_USERNAME),
+            _welcome_text(mention),
             parse_mode=ParseMode.HTML,
         )
         # আগের ওয়েলকাম মেসেজ থাকলে মুছে দাও — শুধু নতুন জনেরটাই থাকবে
@@ -597,8 +629,14 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await is_admin(update, user.id):
         return
 
-    # ফোর্স জয়েন: চ্যানেল/গ্রুপে জয়েন না থাকলে মেসেজ ডিলিট
-    if FORCE_JOIN:
+    # ফোর্স জয়েন: চ্যানেল/গ্রুপে জয়েন না থাকলে মেসেজ ডিলিট।
+    # তবে যে গ্রুপে জয়েন করতে বলা হচ্ছে, সেই গ্রুপের ভেতরে এই নিয়ম
+    # চলবে না — নাহলে ওই গ্রুপে মেসেজ দিতেও চ্যানেলে জয়েন লাগত।
+    _chat_username = (msg.chat.username or "").lower()
+    _is_force_join_target = bool(_chat_username) and any(
+        ref.lstrip("@").lower() == _chat_username for ref in FORCE_JOIN
+    )
+    if FORCE_JOIN and not _is_force_join_target:
         missing = []
         for ref in FORCE_JOIN:
             if not await _is_member_of(context, ref, user.id):
@@ -606,31 +644,42 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if missing:
             try:
                 await msg.delete()
+                stats["force_join_deleted"] += 1
             except Exception as e:
                 logger.warning("force join delete failed: %s", e)
                 return
+            # ওয়েলকামের মতো: গ্রুপে একবারে শুধু একটা নোটিশ থাকবে।
+            # নতুন কেউ মেসেজ দিলে আগের নোটিশ মুছে তারটা দেখাবে,
+            # আর নোটিশটা ২ মিনিট পর নিজে মুছে যাবে।
             now_ts = time.time()
-            if now_ts >= force_join_notice_until.get(user.id, 0):
-                force_join_notice_until[user.id] = now_ts + 60
-                name = html.escape(user.first_name or "বন্ধু")
-                mention = f'<a href="tg://user?id={user.id}">{name}</a>'
-                buttons = [
-                    [InlineKeyboardButton(
-                        f"👉 {ref} এ জয়েন করুন",
-                        url=f"https://t.me/{ref.lstrip('@')}",
-                    )]
-                    for ref in missing if ref.startswith("@")
-                ]
-                sent = await context.bot.send_message(
-                    chat_id=msg.chat.id,
-                    text=(
-                        f"🔒 {mention}, মেসেজ করতে হলে চ্যানেল ও গ্রুপে "
-                        f"জয়েন করুন। জয়েন করে আবার মেসেজ দিন।"
-                    ),
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
-                )
-                asyncio.create_task(_delete_later(sent, NOTICE_DELETE_AFTER))
+            prev = last_force_notice.get(msg.chat.id)
+            if prev and prev[1] == user.id and now_ts - prev[2] < 60:
+                return  # তার নোটিশটাই এখনো দেখাচ্ছে, আবার পাঠানোর দরকার নেই
+            name = html.escape(user.first_name or "বন্ধু")
+            mention = f'<a href="tg://user?id={user.id}">{name}</a>'
+            buttons = [
+                [InlineKeyboardButton(
+                    f"👉 {ref} এ জয়েন করুন",
+                    url=f"https://t.me/{ref.lstrip('@')}",
+                )]
+                for ref in missing if ref.startswith("@")
+            ]
+            sent = await context.bot.send_message(
+                chat_id=msg.chat.id,
+                text=(
+                    f"🔒 {mention}, মেসেজ করতে হলে চ্যানেল ও গ্রুপে "
+                    f"জয়েন করুন। জয়েন করে আবার মেসেজ দিন।"
+                ),
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
+            )
+            if prev:
+                try:
+                    await prev[0].delete()
+                except Exception:
+                    pass
+            last_force_notice[msg.chat.id] = (sent, user.id, now_ts)
+            asyncio.create_task(_delete_later(sent, NOTICE_DELETE_AFTER))
             return
 
     # ফরোয়ার্ড মেসেজ: শুধু অ্যাডমিনরা ফরোয়ার্ড করতে পারবে,
