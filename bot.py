@@ -82,6 +82,12 @@ flood_cooldown_until: dict[int, float] = {}
 LINK_COOLDOWN = 30 * 60  # ৩০ মিনিট, সেকেন্ডে
 last_link_time: dict[int, float] = {}
 link_notice_until: dict[int, float] = {}
+forward_notice_until: dict[int, float] = {}
+long_notice_until: dict[int, float] = {}
+
+# মেসেজের সর্বোচ্চ দৈর্ঘ্য: ২০০ অক্ষরের বেশি লিখলে অটো ডিলিট
+# (অ্যাডমিনদের জন্য এই নিয়ম নেই)
+MAX_MESSAGE_LENGTH = 200
 
 WELCOME_TEXT = """👋 স্বাগতম {name}!
 
@@ -97,6 +103,14 @@ BUY_TEXT = "🛒 গ্রুপ কিনতে মেসেজ করুন @{
 # ওয়েলকাম মেসেজ কত সেকেন্ড পর নিজে মুছে যাবে (গ্রুপ পরিষ্কার রাখতে)
 WELCOME_DELETE_AFTER = 120  # ২ মিনিট
 
+# বটের ওয়ার্নিং/নোটিশ মেসেজও ২ মিনিট পর নিজে মুছে যাবে
+NOTICE_DELETE_AFTER = 120
+
+# একই মেসেজ বার বার: ১ ঘণ্টার মধ্যে একই লেখা আবার দিলে পরেরগুলো
+# ডিলিট হবে আর ওয়ার্নিং পাবে (৩ ওয়ার্নিংয়ে মিউট)
+DUPLICATE_WINDOW = 60 * 60  # ১ ঘণ্টা, সেকেন্ডে
+first_seen_text: dict[tuple, float] = {}
+
 # প্রতিটা গ্রুপের শেষ ওয়েলকাম মেসেজ — নতুন জন এলে আগেরটা মুছে যাবে,
 # যাতে গ্রুপে একসাথে একটার বেশি ওয়েলকাম মেসেজ না থাকে
 last_welcome: dict[int, object] = {}
@@ -107,7 +121,10 @@ last_welcome: dict[int, object] = {}
 # Render রিস্টার্ট হলে হিসাব নতুন করে শুরু হবে — তাই প্রতিদিনের রিপোর্টই
 # মাসের হিসাবের ভরসা। মালিক বটকে একবার /stats পাঠালেই বট তাকে চিনে রাখবে।
 DHAKA = timezone(timedelta(hours=6))
-owner_chat_id: int = 0
+# ADMIN_ID বসানো থাকলে রিস্টার্টের পরও রিপোর্ট মালিকের কাছেই যাবে
+# (প্রাইভেট চ্যাটের ID আর ইউজারের ID একই)। না থাকলে মালিক /stats
+# পাঠালে বট তাকে চিনে রাখবে, কিন্তু রিস্টার্টে সেই চেনা মুছে যাবে।
+owner_chat_id: int = ADMIN_ID
 
 
 def _today() -> str:
@@ -120,6 +137,8 @@ stats = {
     "active_users": set(),
     "messages": 0,
     "links_deleted": 0,
+    "forwards_deleted": 0,
+    "long_deleted": 0,
     "warnings": 0,
 }
 
@@ -131,6 +150,8 @@ def _stats_text(title: str) -> str:
         f"🙋 সক্রিয় ইউজার: {len(stats['active_users'])} জন\n"
         f"💬 মোট মেসেজ: {stats['messages']}টা\n"
         f"🔗 লিংক ডিলিট: {stats['links_deleted']}টা\n"
+        f"↪️ ফরোয়ার্ড ডিলিট: {stats['forwards_deleted']}টা\n"
+        f"📏 লম্বা মেসেজ ডিলিট: {stats['long_deleted']}টা\n"
         f"⚠️ ওয়ার্নিং: {stats['warnings']}টা"
     )
 
@@ -149,7 +170,7 @@ async def _rollover(context: ContextTypes.DEFAULT_TYPE):
             logger.warning("daily report failed: %s", e)
     stats.update(
         date=_today(), joins=0, active_users=set(),
-        messages=0, links_deleted=0, warnings=0,
+        messages=0, links_deleted=0, forwards_deleted=0, long_deleted=0, warnings=0,
     )
 
 
@@ -164,12 +185,21 @@ async def is_admin(update: Update, user_id: int) -> bool:
         return False
 
 
-async def give_warning(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: int, reason: str):
+async def _send_notice(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str, parse_mode=None):
+    """গ্রুপে নোটিশ পাঠাও; ২ মিনিট পর নিজে মুছে যাবে।"""
+    sent = await context.bot.send_message(
+        chat_id=chat_id, text=text, parse_mode=parse_mode,
+    )
+    asyncio.create_task(_delete_later(sent, NOTICE_DELETE_AFTER))
+    return sent
+
+
+async def give_warning(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: int, reason: str, name: str = ""):
     """ওয়ার্নিং দাও; ৩ বার হলে ১ ঘণ্টা মিউট করো।"""
     stats["warnings"] += 1
     warnings[user_id] = warnings.get(user_id, 0) + 1
     count = warnings[user_id]
-    name = update.effective_user.first_name or "বন্ধু"
+    name = name or (update.effective_user.first_name if update.effective_user else None) or "বন্ধু"
 
     if count >= 3:
         try:
@@ -181,20 +211,24 @@ async def give_warning(update: Update, context: ContextTypes.DEFAULT_TYPE, user_
             warnings[user_id] = 0
             # reply নয়, সরাসরি মেসেজ — মূল মেসেজটা মুছে ফেলা হয়ে থাকতে পারে,
             # মুছে ফেলা মেসেজে reply দিলে Telegram পাঠাতে দেয় না
-            await context.bot.send_message(
-                chat_id=update.effective_chat.id,
-                text=f"⛔ {name}, ৩ বার ওয়ার্নিং পেয়েছো — ১ ঘণ্টার জন্য মিউট করা হলো।",
+            await _send_notice(
+                context,
+                update.effective_chat.id,
+                f"⛔ {name}, ৩ বার ওয়ার্নিং পেয়েছো — ১ ঘণ্টার জন্য মিউট করা হলো। "
+                f"অ্যাডমিন চাইলে তার মেসেজে রিপ্লাই দিয়ে /unmute লিখে খুলতে পারবে।",
             )
         except Exception as e:
             logger.warning("mute failed: %s", e)
-            await context.bot.send_message(
-                chat_id=update.effective_chat.id,
-                text=f"⚠️ {name}, ৩ বার ওয়ার্নিং! বটকে অ্যাডমিন বানাও, নাহলে মিউট করতে পারবে না।",
+            await _send_notice(
+                context,
+                update.effective_chat.id,
+                f"⚠️ {name}, ৩ বার ওয়ার্নিং! বটকে অ্যাডমিন বানাও, নাহলে মিউট করতে পারবে না।",
             )
     else:
-        await context.bot.send_message(
-            chat_id=update.effective_chat.id,
-            text=f"⚠️ {name}, {reason} — ওয়ার্নিং {count}/3",
+        await _send_notice(
+            context,
+            update.effective_chat.id,
+            f"⚠️ {name}, {reason} — ওয়ার্নিং {count}/3",
         )
 
 
@@ -237,7 +271,7 @@ async def warn_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("শুধু অ্যাডমিন /warn ব্যবহার করতে পারবে।")
         return
     target = update.message.reply_to_message.from_user
-    await give_warning(update, context, target.id, "অ্যাডমিন ওয়ার্নিং দিয়েছে")
+    await give_warning(update, context, target.id, "অ্যাডমিন ওয়ার্নিং দিয়েছে", name=target.first_name or "")
 
 
 async def _admin_target(update: Update, cmd: str):
@@ -393,13 +427,24 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         await update.message.reply_text("শুধু বটের মালিক /stats ব্যবহার করতে পারবে।")
         return
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("হিসাব দেখতে বটকে প্রাইভেটে /stats পাঠাও।")
+        return
     owner_chat_id = update.effective_chat.id
     await _rollover(context)
-    await update.message.reply_text(
+    text = (
         _stats_text("আজকের হিসাব")
         + "\n\nপ্রতিদিনের হিসাব দিন বদলালে তোমাকে পাঠিয়ে দেবো — "
         "মাস শেষে যোগ করলেই মান্থলি হিসাব পেয়ে যাবে।"
     )
+    if not ADMIN_ID:
+        # রিস্টার্টের পরও রিপোর্ট পেতে একবার ADMIN_ID বসিয়ে রাখতে বলো
+        text += (
+            f"\n\n🔑 তোমার ID: {update.effective_user.id}\n"
+            "Render-এর Environment-এ ADMIN_ID হিসেবে এই নম্বরটা বসিয়ে "
+            "রাখলে বট রিস্টার্ট হলেও প্রতিদিনের রিপোর্ট তোমার কাছেই যাবে।"
+        )
+    await update.message.reply_text(text)
 
 
 async def groups_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -473,10 +518,12 @@ async def welcome(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """গ্রুপের প্রতিটা মেসেজ দেখে স্প্যাম/গালি/কেনার কথা ধরো।"""
     msg = update.message
-    if not msg or not (msg.text or msg.caption):
+    if not msg:
         return
     if msg.chat.type not in ("group", "supergroup"):
         return
+    if not msg.from_user:
+        return  # অ্যানোনিমাস অ্যাডমিন/চ্যানেল পোস্ট — হিসাবের বাইরে রাখো
     known_groups.add(msg.chat.id)  # ব্রডকাস্টের তালিকার জন্য মনে রাখো
     await _rollover(context)
     stats["messages"] += 1
@@ -487,6 +534,51 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # অ্যাডমিনদের মেসেজে হাত দেবে না
     if await is_admin(update, user.id):
+        return
+
+    # ফরোয়ার্ড মেসেজ: শুধু অ্যাডমিনরা ফরোয়ার্ড করতে পারবে,
+    # সাধারণ মেম্বারের ফরোয়ার্ড করা মেসেজ মুছে যাবে
+    if msg.forward_origin is not None:
+        try:
+            await msg.delete()
+            stats["forwards_deleted"] += 1
+        except Exception as e:
+            logger.warning("forward delete failed: %s", e)
+            return
+        now_ts = time.time()
+        if now_ts >= forward_notice_until.get(user.id, 0):
+            forward_notice_until[user.id] = now_ts + 60
+            name = html.escape(user.first_name or "বন্ধু")
+            mention = f'<a href="tg://user?id={user.id}">{name}</a>'
+            await _send_notice(
+                context,
+                msg.chat.id,
+                f"🚫 {mention}, গ্রুপে ফরোয়ার্ড মেসেজ দেওয়া যাবে না। "
+                f"শুধু অ্যাডমিনরা ফরোয়ার্ড করতে পারবে।",
+                parse_mode=ParseMode.HTML,
+            )
+        return
+
+    # লম্বা মেসেজ: ২০০ অক্ষরের বেশি লিখলে অটো ডিলিট
+    if text and len(text) > MAX_MESSAGE_LENGTH:
+        try:
+            await msg.delete()
+            stats["long_deleted"] += 1
+        except Exception as e:
+            logger.warning("long delete failed: %s", e)
+            return
+        now_ts = time.time()
+        if now_ts >= long_notice_until.get(user.id, 0):
+            long_notice_until[user.id] = now_ts + 60
+            name = html.escape(user.first_name or "বন্ধু")
+            mention = f'<a href="tg://user?id={user.id}">{name}</a>'
+            await _send_notice(
+                context,
+                msg.chat.id,
+                f"📏 {mention}, ২০০ অক্ষরের বেশি লম্বা মেসেজ দেওয়া যাবে না। "
+                f"ছোট করে লেখো।",
+                parse_mode=ParseMode.HTML,
+            )
         return
 
     # ০. ফ্লাড: ১০ সেকেন্ডে ৫টার বেশি মেসেজ
@@ -503,6 +595,36 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             logger.warning("flood delete failed: %s", e)
         await give_warning(update, context, user.id, "পরপর অনেক মেসেজ (ফ্লাড) দেওয়া নিষেধ")
+        return
+
+    # একই মেসেজ বার বার: ১ ঘণ্টার মধ্যে একই লেখা আবার দিলে পরেরগুলো
+    # ডিলিট হবে আর ওয়ার্নিং পাবে (৩ ওয়ার্নিংয়ে মিউট,
+    # অ্যাডমিন চাইলে /unmute দিয়ে খুলতে পারবে)
+    if text:
+        norm = " ".join(text.lower().split())
+        if len(norm) >= 4:
+            key = (msg.chat.id, user.id, norm)
+            first = first_seen_text.get(key)
+            if first is not None and now - first < DUPLICATE_WINDOW:
+                try:
+                    await msg.delete()
+                except Exception as e:
+                    logger.warning("duplicate delete failed: %s", e)
+                await give_warning(
+                    update, context, user.id,
+                    "১ ঘণ্টার মধ্যে একই মেসেজ বার বার দেওয়া নিষেধ",
+                )
+                return
+            first_seen_text[key] = now
+            # পুরনো এন্ট্রি জমে গেলে মেয়াদ শেষগুলো ফেলে দাও
+            if len(first_seen_text) > 5000:
+                expired = [k for k, ts in first_seen_text.items()
+                           if now - ts >= DUPLICATE_WINDOW]
+                for k in expired:
+                    del first_seen_text[k]
+
+    # লেখা না থাকলে (শুধু ছবি/স্টিকার) বাকি চেকগুলো লাগবে না
+    if not text:
         return
 
     # ১. গ্রুপ কিনতে চাইলে উত্তর দাও
@@ -542,13 +664,12 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 mention = f'<a href="tg://user?id={user.id}">{name}</a>'
                 # reply নয়, সরাসরি মেসেজ — লিংকের মেসেজটা মুছে ফেলা হয়েছে,
                 # মুছে ফেলা মেসেজে reply দিলে Telegram পাঠাতে দেয় না
-                await context.bot.send_message(
-                    chat_id=msg.chat.id,
-                    text=(
-                        f"⏳ {mention}, ৩০ মিনিটে একবারই লিংক দেওয়া যাবে। "
-                        f"আর প্রায় {mins} মিনিট পর আবার লিংক দিতে পারবে। "
-                        f"সাধারণ মেসেজ যত খুশি দাও, তাতে বাধা নেই।"
-                    ),
+                await _send_notice(
+                    context,
+                    msg.chat.id,
+                    f"⏳ {mention}, ৩০ মিনিটে একবারই লিংক দেওয়া যাবে। "
+                    f"আর প্রায় {mins} মিনিট পর আবার লিংক দিতে পারবে। "
+                    f"সাধারণ মেসেজ যত খুশি দাও, তাতে বাধা নেই।",
                     parse_mode=ParseMode.HTML,
                 )
             return
@@ -575,7 +696,7 @@ def main():
     app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(ChatMemberHandler(track_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, welcome))
-    app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, check_message))
+    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND & ~filters.StatusUpdate.ALL, check_message))
 
     if WEBHOOK_URL:
         # Render ফ্রি প্ল্যানে webhook — ২৪ ঘণ্টা চলবে
