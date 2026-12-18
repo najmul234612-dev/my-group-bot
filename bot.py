@@ -47,6 +47,24 @@ PORT = int(os.environ.get("PORT", "10000"))
 # গ্রুপের ID জানতে বটকে প্রাইভেটে /groups পাঠাও।
 known_groups: set[int] = set()
 
+# অটো পোস্ট: প্রতি ঘণ্টায় এই মেসেজগুলো ঘুরিয়ে ঘুরিয়ে সব পরিচিত
+# গ্রুপে পোস্ট হবে। কোন ঘণ্টায় কোনটা যাবে তা ঘণ্টার হিসাবেই ঠিক
+# হয়, তাই সার্ভার রিস্টার্ট হলেও ক্রম নষ্ট হয় না।
+AUTO_POSTS = [
+    "https://t.me/+En-El1axSaE4NDY1",
+    "https://t.me/+Skf5Uczw3FtlOWJl",
+    "https://t.me/+NSVmzTa7g_gzMWE9",
+    (
+        "🔥 কম দামে আমাদের নিজস্ব গ্রুপ কিনুন!\n\n"
+        "💎 সরাসরি এডমিনের কাছ থেকে।\n"
+        "🛡️ সাথে পাচ্ছেন লাইফটাইম সার্ভিস।\n\n"
+        "📩 নিতে ইনবক্স করুন 👇\n"
+        "✨ @noyon_groupp"
+    ),
+]
+_last_post_hour: int | None = None
+DHAKA = timezone(timedelta(hours=6))
+
 # ফোর্স জয়েন: মেসেজ করতে হলে এই চ্যানেল/গ্রুপে জয়েন থাকতে হবে।
 # Render-এ FORCE_JOIN হিসেবে কমা দিয়ে বসাবে, যেমন: @mychannel,@mygroup
 # বটকে ওই চ্যানেল/গ্রুপে অ্যাডমিন বানাতে হবে, নাহলে যাচাই করা যাবে না।
@@ -149,8 +167,11 @@ def _numbered_rules() -> str:
 def _welcome_text(name: str) -> str:
     return (
         f"👋 স্বাগতম {name}!\n\n"
-        f"📌 গ্রুপের নিয়ম:\n{_numbered_rules()}\n\n"
-        f"🛒 গ্রুপ কিনতে মেসেজ করুন @{ADMIN_USERNAME}"
+        "🔥 কম দামে আমাদের নিজস্ব গ্রুপ কিনুন!\n\n"
+        "💎 সরাসরি এডমিনের কাছ থেকে।\n"
+        "🛡️ সাথে পাচ্ছেন লাইফটাইম সার্ভিস।\n\n"
+        "📩 নিতে ইনবক্স করুন 👇\n"
+        f"✨ @{ADMIN_USERNAME}"
     )
 
 BUY_TEXT = "🛒 গ্রুপ কিনতে মেসেজ করুন @{admin}"
@@ -606,6 +627,19 @@ async def welcome(update: Update, context: ContextTypes.DEFAULT_TYPE):
         last_welcome[chat_id] = sent
         # ২ মিনিট পর ওয়েলকাম মেসেজ নিজে মুছে যাবে
         asyncio.create_task(_delete_later(sent, WELCOME_DELETE_AFTER))
+    # "অমুক জয়েন করেছে" সার্ভিস মেসেজটা লুকিয়ে দাও
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
+
+async def hide_left(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """\"অমুক গ্রুপ ছেড়েছে\" সার্ভিস মেসেজটা লুকিয়ে দাও।"""
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
 
 
 async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -829,6 +863,50 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
 
+async def _send_auto_post(context: ContextTypes.DEFAULT_TYPE):
+    """এই ঘণ্টার মেসেজটা সব পরিচিত গ্রুপে পোস্ট করো।"""
+    hour = datetime.now(DHAKA).hour
+    text = AUTO_POSTS[hour % len(AUTO_POSTS)]
+    for chat_id in list(known_groups):
+        try:
+            await context.bot.send_message(chat_id=chat_id, text=text)
+        except Exception as e:
+            logger.warning("auto post failed for %s: %s", chat_id, e)
+
+
+async def auto_post_job(context: ContextTypes.DEFAULT_TYPE):
+    """প্রতি ঘণ্টায় একবার অটো পোস্ট (৫ মিনিট পর পর যাচাই করে)।"""
+    global _last_post_hour
+    now = datetime.now(DHAKA)
+    hour = now.hour
+    if _last_post_hour is None:
+        # সার্ভার ঘুম থেকে উঠলেই এই যাচাই চলে। ঘণ্টার শুরুর দিকে
+        # (প্রথম ১০ মিনিটে) উঠলে এই ঘণ্টার পোস্টটা এখনই পাঠাও,
+        # নাহলে ঘুমের কারণে পোস্ট মিস হয়ে যাবে।
+        _last_post_hour = hour
+        if now.minute <= 10 and known_groups:
+            await _send_auto_post(context)
+        return
+    if hour != _last_post_hour:
+        _last_post_hour = hour
+        if known_groups:
+            await _send_auto_post(context)
+
+
+async def autopost_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """অ্যাডমিন চাইলে এখনই একটা অটো পোস্ট পাঠাও (টেস্টের জন্য)।"""
+    chat = update.effective_chat
+    if chat.type not in ("group", "supergroup"):
+        return
+    if not await is_admin(update, update.effective_user.id):
+        return
+    known_groups.add(chat.id)
+    hour = datetime.now(DHAKA).hour
+    await context.bot.send_message(
+        chat_id=chat.id, text=AUTO_POSTS[hour % len(AUTO_POSTS)]
+    )
+
+
 def main():
     if not BOT_TOKEN:
         raise SystemExit("BOT_TOKEN দেওয়া হয়নি — Render-এর Environment-এ বসাও।")
@@ -846,9 +924,15 @@ def main():
     app.add_handler(CommandHandler("broadcast", broadcast_cmd))
     app.add_handler(CommandHandler("groups", groups_cmd))
     app.add_handler(CommandHandler("stats", stats_cmd))
+    app.add_handler(CommandHandler("autopost", autopost_cmd))
     app.add_handler(ChatMemberHandler(track_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, welcome))
+    app.add_handler(MessageHandler(filters.StatusUpdate.LEFT_CHAT_MEMBER, hide_left))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND & ~filters.StatusUpdate.ALL, check_message))
+
+    # অটো পোস্টের যাচাই: ৫ মিনিট পর পর দেখবে নতুন ঘণ্টা শুরু হলো কিনা
+    if app.job_queue:
+        app.job_queue.run_repeating(auto_post_job, interval=300, first=30)
 
     if WEBHOOK_URL:
         # Render ফ্রি প্ল্যানে webhook — ২৪ ঘণ্টা চলবে
