@@ -907,6 +907,22 @@ async def autopost_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+
+async def delete_command_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """গ্রুপে কমান্ড লেখা মেসেজ মুছে দাও, যাতে পরিবেশ নষ্ট না হয়।
+
+    কমান্ডের কাজ আগে হয়ে যায় (আলাদা হ্যান্ডলার গ্রুপে চলে),
+    তারপর লেখাটা মুছে যায়। প্রাইভেট চ্যাটে হাত দেবে না।
+    """
+    msg = update.message
+    if not msg or msg.chat.type not in ("group", "supergroup"):
+        return
+    try:
+        await msg.delete()
+    except Exception:
+        pass
+
+
 def main():
     if not BOT_TOKEN:
         raise SystemExit("BOT_TOKEN দেওয়া হয়নি — Render-এর Environment-এ বসাও।")
@@ -929,6 +945,9 @@ def main():
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, welcome))
     app.add_handler(MessageHandler(filters.StatusUpdate.LEFT_CHAT_MEMBER, hide_left))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND & ~filters.StatusUpdate.ALL, check_message))
+    app.add_handler(
+        MessageHandler(filters.COMMAND, delete_command_message), group=1
+    )
 
     # অটো পোস্টের যাচাই: ৫ মিনিট পর পর দেখবে নতুন ঘণ্টা শুরু হলো কিনা
     if app.job_queue:
