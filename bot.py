@@ -35,6 +35,8 @@ logger = logging.getLogger(__name__)
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 # তোমার Telegram ইউজারনেম (@ ছাড়া) — Render-এ ADMIN_USERNAME হিসেবে বসাবে
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "YOUR_USERNAME")
+# গ্রুপ কেনার যোগাযোগ (ওয়েলকাম/অটো পোস্ট/buy উত্তরে দেখাবে)
+SALES_CONTACT = "gurupsells"
 # তোমার Telegram User ID (ঐচ্ছিক) — @userinfobot থেকে পাবে
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0") or 0)
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "")  # যেমন: https://telegram-group-bot-xxxx.onrender.com
@@ -59,7 +61,7 @@ AUTO_POSTS = [
         "💎 সরাসরি এডমিনের কাছ থেকে।\n"
         "🛡️ সাথে পাচ্ছেন লাইফটাইম সার্ভিস।\n\n"
         "📩 নিতে ইনবক্স করুন 👇\n"
-        "✨ @noyon_groupp"
+        "✨ @gurupsells"
     ),
 ]
 _last_post_hour: int | None = None
@@ -126,10 +128,10 @@ FLOOD_WINDOW = 10
 message_times: dict[int, deque] = defaultdict(deque)
 flood_cooldown_until: dict[int, float] = {}
 
-# লিংক নিয়ম: একজন মেম্বার ৩০ মিনিটে মাত্র একবার লিংক দিতে পারবে।
+# লিংক নিয়ম: একজন মেম্বার ১০ মিনিটে মাত্র একবার লিংক দিতে পারবে।
 # সাধারণ মেসেজে কোনো বাধা নেই — শুধু লিংকের জন্য এই অপেক্ষা।
 # (মেমোরিতে থাকে — Render রিস্টার্ট হলে গোনা নতুন করে শুরু হয়)
-LINK_COOLDOWN = 30 * 60  # ৩০ মিনিট, সেকেন্ডে
+LINK_COOLDOWN = 10 * 60  # ১০ মিনিট, সেকেন্ডে
 last_link_time: dict[int, float] = {}
 link_notice_until: dict[int, float] = {}
 forward_notice_until: dict[int, float] = {}
@@ -147,7 +149,7 @@ def _rules_lines() -> list[str]:
             "মেসেজ করতে হলে আগে জয়েন করতে হবে: " + ", ".join(FORCE_JOIN)
         )
     lines += [
-        "লিংক ৩০ মিনিটে একবারই দেওয়া যাবে",
+        "লিংক ১০ মিনিটে একবারই দেওয়া যাবে",
         "ফরোয়ার্ড মেসেজ দেওয়া যাবে না (শুধু অ্যাডমিনরা পারবে)",
         "২০০ অক্ষরের বেশি লম্বা মেসেজ দেওয়া যাবে না",
         "১ ঘণ্টার মধ্যে একই মেসেজ বার বার দেওয়া যাবে না",
@@ -171,7 +173,7 @@ def _welcome_text(name: str) -> str:
         "💎 সরাসরি এডমিনের কাছ থেকে।\n"
         "🛡️ সাথে পাচ্ছেন লাইফটাইম সার্ভিস।\n\n"
         "📩 নিতে ইনবক্স করুন 👇\n"
-        f"✨ @{ADMIN_USERNAME}"
+        f"✨ @{SALES_CONTACT}"
     )
 
 BUY_TEXT = "🛒 গ্রুপ কিনতে মেসেজ করুন @{admin}"
@@ -318,7 +320,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "👋 আমি গ্রুপ ম্যানেজার বট।\n\n"
         "আমাকে গ্রুপে অ্যাডমিন বানালে আমি:\n"
         "✅ নতুন মেম্বারকে স্বাগতম জানাবো\n"
-        "🔗 লিংক ৩০ মিনিটে একবার — বেশি দিলে মুছে দেবো\n"
+        "🔗 লিংক ১০ মিনিটে একবার — বেশি দিলে মুছে দেবো\n"
         "↪️ ফরোয়ার্ড মেসেজ মুছে দেবো (শুধু অ্যাডমিনরা পারবে)\n"
         "📏 ২০০ অক্ষরের বেশি লম্বা মেসেজ মুছে দেবো\n"
         "🔁 ১ ঘণ্টার মধ্যে একই মেসেজ বার বার দিলে মুছে ওয়ার্নিং দেবো\n"
@@ -330,7 +332,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         + "🤖 অ্যাডমিন ছাড়া কেউ বট যোগ করলে সরিয়ে দেবো\n"
         "🚫 স্প্যাম/গালির মেসেজ মুছে দেবো\n"
         "⚠️ ৩ বার ওয়ার্নিং দিলে মিউট করবো\n\n"
-        f"🛒 গ্রুপ কিনতে মেসেজ করুন @{ADMIN_USERNAME}\n\n"
+        f"🛒 গ্রুপ কিনতে মেসেজ করুন @{SALES_CONTACT}\n\n"
         "কমান্ড: /rules — নিয়ম | /buy — গ্রুপ কেনার তথ্য\n"
         "অ্যাডমিন কমান্ড (রিপ্লাই দিয়ে): /warn /mute /unmute /ban /unban"
     )
@@ -339,12 +341,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def rules(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"📌 গ্রুপের নিয়ম:\n{_numbered_rules()}\n\n"
-        f"🛒 গ্রুপ কিনতে মেসেজ করুন @{ADMIN_USERNAME}"
+        f"🛒 গ্রুপ কিনতে মেসেজ করুন @{SALES_CONTACT}"
     )
 
 
 async def buy(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(BUY_TEXT.format(admin=ADMIN_USERNAME))
+    await update.message.reply_text(BUY_TEXT.format(admin=SALES_CONTACT))
 
 
 async def warn_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -819,13 +821,33 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await give_warning(update, context, user.id, "খারাপ ভাষা ব্যবহার করা নিষেধ")
         return
 
-    # ৩. লিংক: ৩০ মিনিটে একবার চলবে, তার আগে আবার দিলে মুছে জানিয়ে দাও
+    # ৩. লিংক: ১০ মিনিটে একবার চলবে, তার আগে আবার দিলে মুছে জানিয়ে দাও
     #    (সাধারণ মেসেজে এই নিয়ম নেই)
     entities = list(msg.entities or []) + list(msg.caption_entities or [])
     has_link = bool(LINK_RE.search(text)) or any(
         e.type in ("url", "text_link") for e in entities
     )
     if has_link:
+        # এক মেসেজে শুধু একটা লিংক — একসাথে অনেকগুলো দিলে মুছে দাও
+        url_entities = [e for e in entities if e.type in ("url", "text_link")]
+        link_count = len(url_entities) if url_entities else len(LINK_RE.findall(text))
+        if link_count > 1:
+            try:
+                await msg.delete()
+                stats["links_deleted"] += 1
+            except Exception as e:
+                logger.warning("delete failed: %s", e)
+                return
+            name = html.escape(user.first_name or "বন্ধু")
+            mention = f'<a href="tg://user?id={user.id}">{name}</a>'
+            await _send_notice(
+                context,
+                msg.chat.id,
+                f"🔗 {mention}, একসাথে অনেকগুলো লিংক দেওয়া যাবে না। "
+                f"একবারে শুধু একটা লিংক দাও।",
+                parse_mode=ParseMode.HTML,
+            )
+            return
         now_ts = time.time()
         last = last_link_time.get(user.id, 0)
         wait = LINK_COOLDOWN - (now_ts - last)
@@ -847,7 +869,7 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await _send_notice(
                     context,
                     msg.chat.id,
-                    f"⏳ {mention}, ৩০ মিনিটে একবারই লিংক দেওয়া যাবে। "
+                    f"⏳ {mention}, ১০ মিনিটে একবারই লিংক দেওয়া যাবে। "
                     f"আর প্রায় {mins} মিনিট পর আবার লিংক দিতে পারবে। "
                     f"সাধারণ মেসেজ যত খুশি দাও, তাতে বাধা নেই।",
                     parse_mode=ParseMode.HTML,
@@ -859,7 +881,7 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # গ্রুপ কিনতে চাইলে উত্তর দাও — সবার শেষে, যাতে "buy/price" লিখে
     # কেউ লিংক বা গালির নিয়ম এড়াতে না পারে
     if any(w in text for w in BUY_WORDS) or any(w in low for w in ["buy", "price"]):
-        await msg.reply_text(BUY_TEXT.format(admin=ADMIN_USERNAME))
+        await msg.reply_text(BUY_TEXT.format(admin=SALES_CONTACT))
         return
 
 
