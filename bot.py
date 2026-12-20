@@ -152,7 +152,7 @@ def _rules_lines() -> list[str]:
         "লিংক ১০ মিনিটে একবারই দেওয়া যাবে",
         "ফরোয়ার্ড মেসেজ দেওয়া যাবে না (শুধু অ্যাডমিনরা পারবে)",
         "২০০ অক্ষরের বেশি লম্বা মেসেজ দেওয়া যাবে না",
-        "১ ঘণ্টার মধ্যে একই মেসেজ বার বার দেওয়া যাবে না",
+        "একই টেক্সট ৫ বারের বেশি দিলে মিউট (লিংকে মিউট নেই)",
         "অ্যাডমিন ছাড়া গ্রুপে বট যোগ করা যাবে না",
         "গালি বা স্প্যাম করলে ৩ বার ওয়ার্নিং, তারপর ১ ঘণ্টা মিউট",
     ]
@@ -184,10 +184,10 @@ WELCOME_DELETE_AFTER = 120  # ২ মিনিট
 # বটের ওয়ার্নিং/নোটিশ মেসেজও ২ মিনিট পর নিজে মুছে যাবে
 NOTICE_DELETE_AFTER = 120
 
-# একই মেসেজ বার বার: ১ ঘণ্টার মধ্যে একই লেখা আবার দিলে পরেরগুলো
-# ডিলিট হবে আর ওয়ার্নিং পাবে (৩ ওয়ার্নিংয়ে মিউট)
+# একই টেক্সট বার বার: ১ ঘণ্টার মধ্যে একই লেখা ৫ বারের বেশি দিলে মিউট।
+# লিংকের মেসেজ এই নিয়মে পড়বে না — লিংক দিলে মিউট হবে না।
 DUPLICATE_WINDOW = 60 * 60  # ১ ঘণ্টা, সেকেন্ডে
-first_seen_text: dict[tuple, float] = {}
+text_history: dict[tuple, list] = defaultdict(list)
 
 # প্রতিটা গ্রুপের শেষ ওয়েলকাম মেসেজ — নতুন জন এলে আগেরটা মুছে যাবে,
 # যাতে গ্রুপে একসাথে একটার বেশি ওয়েলকাম মেসেজ না থাকে
@@ -341,7 +341,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🔗 লিংক ১০ মিনিটে একবার — বেশি দিলে মুছে দেবো\n"
         "↪️ ফরোয়ার্ড মেসেজ মুছে দেবো (শুধু অ্যাডমিনরা পারবে)\n"
         "📏 ২০০ অক্ষরের বেশি লম্বা মেসেজ মুছে দেবো\n"
-        "🔁 ১ ঘণ্টার মধ্যে একই মেসেজ বার বার দিলে মুছে ওয়ার্নিং দেবো\n"
+        "🔁 একই টেক্সট ৫ বারের বেশি দিলে মিউট, লিংক দিলে মিউট হবে না\n"
         + (
             "🔒 চ্যানেল/গ্রুপে জয়েন না থাকলে মেসেজ মুছে দেবো ("
             + ", ".join(FORCE_JOIN) + ")\n"
@@ -805,31 +805,52 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await give_warning(update, context, user.id, "পরপর অনেক মেসেজ (ফ্লাড) দেওয়া নিষেধ")
         return
 
-    # একই মেসেজ বার বার: ১ ঘণ্টার মধ্যে একই লেখা আবার দিলে পরেরগুলো
-    # ডিলিট হবে আর ওয়ার্নিং পাবে (৩ ওয়ার্নিংয়ে মিউট,
-    # অ্যাডমিন চাইলে /unmute দিয়ে খুলতে পারবে)
+    # একই টেক্সট বার বার: ১ ঘণ্টার মধ্যে একই লেখা ৫ বারের বেশি দিলে
+    # মিউট। লিংকের মেসেজ এই নিয়মে পড়বে না — লিংক দিলে মিউট হবে না,
+    # লিংকের জন্য শুধু ১০ মিনিটে একবারের নিয়মটা চলবে।
     if text:
+        entities_all = list(msg.entities or []) + list(msg.caption_entities or [])
+        is_link_msg = bool(LINK_RE.search(text)) or any(
+            e.type in ("url", "text_link") for e in entities_all
+        )
         norm = " ".join(text.lower().split())
-        if len(norm) >= 4:
+        if not is_link_msg and len(norm) >= 4:
             key = (msg.chat.id, user.id, norm)
-            first = first_seen_text.get(key)
-            if first is not None and now - first < DUPLICATE_WINDOW:
+            history = [t for t in text_history[key] if now - t < DUPLICATE_WINDOW]
+            history.append(now)
+            text_history[key] = history
+            if len(history) > 5:
+                text_history[key] = []
                 try:
                     await msg.delete()
                 except Exception as e:
                     logger.warning("duplicate delete failed: %s", e)
-                await give_warning(
-                    update, context, user.id,
-                    "১ ঘণ্টার মধ্যে একই মেসেজ বার বার দেওয়া নিষেধ",
+                until = datetime.now(timezone.utc) + timedelta(minutes=30)
+                try:
+                    await msg.chat.restrict_member(
+                        user.id,
+                        permissions=ChatPermissions(can_send_messages=False),
+                        until_date=until,
+                    )
+                except Exception as e:
+                    logger.warning("duplicate mute failed: %s", e)
+                    return
+                name = html.escape(user.first_name or "বন্ধু")
+                mention = f'<a href="tg://user?id={user.id}">{name}</a>'
+                await _send_notice(
+                    context,
+                    msg.chat.id,
+                    f"🔇 {mention}, একই টেক্সট বারবার দেওয়ায় "
+                    f"৩০ মিনিটের জন্য মিউট করা হলো।",
+                    parse_mode=ParseMode.HTML,
                 )
                 return
-            first_seen_text[key] = now
             # পুরনো এন্ট্রি জমে গেলে মেয়াদ শেষগুলো ফেলে দাও
-            if len(first_seen_text) > 5000:
-                expired = [k for k, ts in first_seen_text.items()
-                           if now - ts >= DUPLICATE_WINDOW]
+            if len(text_history) > 5000:
+                expired = [k for k, ts_list in text_history.items()
+                           if not ts_list or now - ts_list[-1] >= DUPLICATE_WINDOW]
                 for k in expired:
-                    del first_seen_text[k]
+                    del text_history[k]
 
     # লেখা না থাকলে (শুধু ছবি/স্টিকার) বাকি চেকগুলো লাগবে না
     if not text:
