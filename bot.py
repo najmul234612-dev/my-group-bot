@@ -671,6 +671,14 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if not msg.from_user:
         return  # অ্যানোনিমাস অ্যাডমিন/চ্যানেল পোস্ট — হিসাবের বাইরে রাখো
+    # অ্যানোনিমাস অ্যাডমিন হিসেবে পোস্ট করলে মেসেজটা গ্রুপের নামে আসে —
+    # ওনার/অ্যাডমিনই লিখছেন, তাই ফোর্স জয়েনসহ কোনো নিয়ম চলবে না
+    if msg.sender_chat and msg.sender_chat.id == msg.chat.id:
+        known_groups.add(msg.chat.id)
+        return
+    if msg.from_user.id == 1087968824:  # GroupAnonymousBot
+        known_groups.add(msg.chat.id)
+        return
     known_groups.add(msg.chat.id)  # ব্রডকাস্টের তালিকার জন্য মনে রাখো
     await _rollover(context)
     stats["messages"] += 1
