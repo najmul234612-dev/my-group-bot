@@ -256,12 +256,30 @@ async def _rollover(context: ContextTypes.DEFAULT_TYPE):
 
 
 async def is_admin(update: Update, user_id: int) -> bool:
-    """ইউজার গ্রুপের অ্যাডমিন কি না দেখো।"""
+    """ইউজার গ্রুপের অ্যাডমিন/ওনার কি না দেখো।
+
+    ওনার/অ্যাডমিনের মেসেজে কোনো নিয়ম চলবে না — ফোর্স জয়েনও না।
+    একভাবে যাচাই ব্যর্থ হলে অন্যভাবে চেষ্টা করো, যাতে ওনারের
+    মেসেজ ভুলে মুছে না যায়।
+    """
     if ADMIN_ID and user_id == ADMIN_ID:
         return True
+    msg = update.effective_message
+    user = msg.from_user if msg else None
+    if user and user.username and ADMIN_USERNAME and (
+        user.username.lower() == ADMIN_USERNAME.lower()
+    ):
+        return True
+    chat = update.effective_chat
     try:
-        member = await update.effective_chat.get_member(user_id)
-        return member.status in ("administrator", "creator")
+        member = await chat.get_member(user_id)
+        if member.status in ("administrator", "creator"):
+            return True
+    except Exception:
+        pass
+    try:
+        admins = await chat.get_administrators()
+        return any(a.user.id == user_id for a in admins)
     except Exception:
         return False
 
