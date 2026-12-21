@@ -22,6 +22,7 @@ from telegram.ext import (
     CommandHandler,
     MessageHandler,
     ChatMemberHandler,
+    ChatJoinRequestHandler,
     ContextTypes,
     filters,
 )
@@ -71,7 +72,12 @@ DHAKA = timezone(timedelta(hours=6))
 # Render-এ FORCE_JOIN হিসেবে কমা দিয়ে বসাবে, যেমন: @mychannel,@mygroup
 # বটকে ওই চ্যানেল/গ্রুপে অ্যাডমিন বানাতে হবে, নাহলে যাচাই করা যাবে না।
 FORCE_JOIN = [c.strip() for c in os.environ.get("FORCE_JOIN", "").split(",") if c.strip()]
+# প্রাইভেট চ্যানেলের ইনভাইট লিংক (জয়েন বোতামের জন্য), Render-এ FORCE_JOIN_LINK
+FORCE_JOIN_LINK = os.environ.get("FORCE_JOIN_LINK", "")
 _join_cache: dict[tuple, tuple] = {}
+# যারা জয়েন রিকোয়েস্ট দিয়েছে: (চ্যানেলের ID, user_id)।
+# রিকোয়েস্ট দিলেই মেসেজ করতে পারবে, approve/add করার দরকার নেই।
+join_requested: set[tuple] = set()
 # গ্রুপে একবারে শুধু একটা ফোর্স-জয়েন নোটিশ থাকবে (ওয়েলকামের মতো):
 # chat_id -> (নোটিশ মেসেজ, কার জন্য, কখন পাঠানো)
 last_force_notice: dict[int, tuple] = {}
@@ -79,13 +85,19 @@ last_force_notice: dict[int, tuple] = {}
 
 async def _is_member_of(context: ContextTypes.DEFAULT_TYPE, chat_ref: str, user_id: int) -> bool:
     """ইউজার ওই চ্যানেল/গ্রুপের মেম্বার কি না (৫ মিনিট ক্যাশে থাকে)।"""
+    # জয়েন রিকোয়েস্ট দিয়ে থাকলেই চলবে, approve লাগবে না
+    ref_id = int(chat_ref) if chat_ref.lstrip("-").isdigit() else None
+    if ref_id is not None and (ref_id, user_id) in join_requested:
+        return True
+    if any(uid == user_id for (_cid, uid) in join_requested):
+        return True
     key = (chat_ref, user_id)
     cached = _join_cache.get(key)
     now = time.time()
     if cached and cached[1] > now:
         return cached[0]
     try:
-        member = await context.bot.get_chat_member(chat_ref, user_id)
+        member = await context.bot.get_chat_member(ref_id if ref_id is not None else chat_ref, user_id)
         ok = member.status in ("member", "administrator", "creator") or (
             member.status == "restricted" and getattr(member, "is_member", False)
         )
@@ -674,6 +686,41 @@ async def hide_left(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pass
 
 
+async def on_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """জয়েন রিকোয়েস্ট এলে মনে রাখো — রিকোয়েস্ট দিলেই সে মেসেজ করতে পারবে।"""
+    req = update.chat_join_request
+    if req:
+        join_requested.add((req.chat.id, req.from_user.id))
+        logger.info("join request recorded: chat=%s user=%s", req.chat.id, req.from_user.id)
+
+
+_reported_channels: set[int] = set()
+
+
+async def on_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """চ্যানেলে পোস্ট দেখলে চ্যানেলের ID মালিককে প্রাইভেটে জানাও (একবার)।"""
+    post = update.channel_post
+    if not post:
+        return
+    chat = post.chat
+    if chat.id in _reported_channels:
+        return
+    _reported_channels.add(chat.id)
+    logger.info("channel post seen: %s (%s)", chat.id, chat.title)
+    if owner_chat_id:
+        try:
+            await context.bot.send_message(
+                chat_id=owner_chat_id,
+                text=(
+                    f"📢 চ্যানেলের ID: {chat.id}\n"
+                    f"Render-এর Environment-এ FORCE_JOIN হিসেবে এই ID বসালে "
+                    f"প্রাইভেট চ্যানেল দিয়ে ফোর্স জয়েন চালু হবে।"
+                ),
+            )
+        except Exception as e:
+            logger.warning("channel id report failed: %s", e)
+
+
 async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """গ্রুপের প্রতিটা মেসেজ দেখে স্প্যাম/গালি/কেনার কথা ধরো।"""
     msg = update.message
@@ -731,18 +778,23 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return  # তার নোটিশটাই এখনো দেখাচ্ছে, আবার পাঠানোর দরকার নেই
             name = html.escape(user.first_name or "বন্ধু")
             mention = f'<a href="tg://user?id={user.id}">{name}</a>'
-            buttons = [
-                [InlineKeyboardButton(
-                    f"👉 {ref} এ জয়েন করুন",
-                    url=f"https://t.me/{ref.lstrip('@')}",
-                )]
-                for ref in missing if ref.startswith("@")
-            ]
+            buttons = []
+            for ref in missing:
+                if ref.startswith("@"):
+                    buttons.append([InlineKeyboardButton(
+                        f"👉 {ref} এ জয়েন করুন",
+                        url=f"https://t.me/{ref.lstrip('@')}",
+                    )])
+                elif FORCE_JOIN_LINK:
+                    buttons.append([InlineKeyboardButton(
+                        "👉 চ্যানেলে জয়েন রিকোয়েস্ট দিন",
+                        url=FORCE_JOIN_LINK,
+                    )])
             sent = await context.bot.send_message(
                 chat_id=msg.chat.id,
                 text=(
-                    f"🔒 {mention}, মেসেজ করতে হলে চ্যানেল ও গ্রুপে "
-                    f"জয়েন করুন। জয়েন করে আবার মেসেজ দিন।"
+                    f"🔒 {mention}, মেসেজ করতে হলে চ্যানেলে জয়েন "
+                    f"রিকোয়েস্ট দিন। রিকোয়েস্ট দিলেই মেসেজ করতে পারবেন।"
                 ),
                 parse_mode=ParseMode.HTML,
                 reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
@@ -1022,6 +1074,8 @@ def main():
     app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CommandHandler("autopost", autopost_cmd))
     app.add_handler(ChatMemberHandler(track_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(ChatJoinRequestHandler(on_join_request))
+    app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST, on_channel_post))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, welcome))
     app.add_handler(MessageHandler(filters.StatusUpdate.LEFT_CHAT_MEMBER, hide_left))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND & ~filters.StatusUpdate.ALL, check_message))
