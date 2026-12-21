@@ -284,11 +284,23 @@ async def is_admin(update: Update, user_id: int) -> bool:
         return False
 
 
+# গ্রুপে একবারে শুধু একটা নোটিশ থাকবে (ওয়েলকাম মেসেজের মতো):
+# নতুন নোটিশ এলে আগেরটা মুছে যাবে, আর নোটিশ ২ মিনিট পর নিজে মুছবে
+last_notice: dict[int, object] = {}
+
+
 async def _send_notice(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str, parse_mode=None):
-    """গ্রুপে নোটিশ পাঠাও; ২ মিনিট পর নিজে মুছে যাবে।"""
+    """গ্রুপে নোটিশ পাঠাও — ওয়েলকামের মতো একবারে একটাই থাকবে।"""
     sent = await context.bot.send_message(
         chat_id=chat_id, text=text, parse_mode=parse_mode,
     )
+    prev = last_notice.get(chat_id)
+    if prev is not None:
+        try:
+            await prev.delete()
+        except Exception:
+            pass
+    last_notice[chat_id] = sent
     asyncio.create_task(_delete_later(sent, NOTICE_DELETE_AFTER))
     return sent
 
@@ -890,8 +902,7 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _send_notice(
                 context,
                 msg.chat.id,
-                f"🔗 {mention}, একসাথে অনেকগুলো লিংক দেওয়া যাবে না। "
-                f"একবারে শুধু একটা লিংক দাও।",
+                f"🔗 {mention}, শুধুমাত্র একটি লিংক শেয়ার করুন।",
                 parse_mode=ParseMode.HTML,
             )
             return
