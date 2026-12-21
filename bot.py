@@ -721,6 +721,20 @@ async def on_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
             logger.warning("channel id report failed: %s", e)
 
 
+async def on_private_forward(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """প্রাইভেটে চ্যানেলের মেসেজ ফরোয়ার্ড করলে চ্যানেলের ID জানিয়ে দাও।"""
+    msg = update.message
+    if not msg or msg.chat.type != "private":
+        return
+    origin = msg.forward_origin
+    chat = getattr(origin, "chat", None)
+    if chat:
+        await msg.reply_text(
+            f"📢 চ্যানেলের ID: {chat.id}\n"
+            f"Render-এর Environment-এ FORCE_JOIN হিসেবে এই ID বসাও।"
+        )
+
+
 async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """গ্রুপের প্রতিটা মেসেজ দেখে স্প্যাম/গালি/কেনার কথা ধরো।"""
     msg = update.message
@@ -1076,6 +1090,7 @@ def main():
     app.add_handler(ChatMemberHandler(track_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(ChatJoinRequestHandler(on_join_request))
     app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST, on_channel_post))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.FORWARDED, on_private_forward))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, welcome))
     app.add_handler(MessageHandler(filters.StatusUpdate.LEFT_CHAT_MEMBER, hide_left))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND & ~filters.StatusUpdate.ALL, check_message))
