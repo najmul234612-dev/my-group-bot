@@ -89,8 +89,8 @@ async def _is_member_of(context: ContextTypes.DEFAULT_TYPE, chat_ref: str, user_
     ref_id = int(chat_ref) if chat_ref.lstrip("-").isdigit() else None
     if ref_id is not None and (ref_id, user_id) in join_requested:
         return True
-    if any(uid == user_id for (_cid, uid) in join_requested):
-        return True
+    # খেয়াল: প্রাইভেট চ্যানেলে রিকোয়েস্ট দিলে শুধু ওই চ্যানেলের শর্তই
+    # পূরণ হবে — @username চ্যানেলেও আলাদা করে জয়েন থাকতে হবে
     key = (chat_ref, user_id)
     cached = _join_cache.get(key)
     now = time.time()
@@ -144,7 +144,9 @@ flood_cooldown_until: dict[int, float] = {}
 # সাধারণ মেসেজে কোনো বাধা নেই — শুধু লিংকের জন্য এই অপেক্ষা।
 # (মেমোরিতে থাকে — Render রিস্টার্ট হলে গোনা নতুন করে শুরু হয়)
 LINK_COOLDOWN = 10 * 60  # ১০ মিনিট, সেকেন্ডে
-last_link_time: dict[int, float] = {}
+# (গ্রুপের ID, user_id) -> শেষ লিংক দেওয়ার সময়।
+# প্রতিটা গ্রুপের হিসাব আলাদা — এক গ্রুপে লিংক দিলে অন্য গ্রুপে অপেক্ষা করতে হবে না।
+last_link_time: dict[tuple, float] = {}
 link_notice_until: dict[int, float] = {}
 forward_notice_until: dict[int, float] = {}
 long_notice_until: dict[int, float] = {}
@@ -804,12 +806,26 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         "👉 চ্যানেলে জয়েন রিকোয়েস্ট দিন",
                         url=FORCE_JOIN_LINK,
                     )])
-            sent = await context.bot.send_message(
-                chat_id=msg.chat.id,
-                text=(
+            _need_join = any(r.startswith("@") for r in missing)
+            _need_req = any(not r.startswith("@") for r in missing)
+            if _need_join and _need_req:
+                _fj_text = (
+                    f"🔒 {mention}, মেসেজ করতে হলে দুটোতেই জয়েন করতে হবে — "
+                    f"একটাতে জয়েন করুন, আরেকটাতে জয়েন রিকোয়েস্ট দিন। "
+                    f"রিকোয়েস্ট দিলেই হবে, approve লাগবে না।"
+                )
+            elif _need_req:
+                _fj_text = (
                     f"🔒 {mention}, মেসেজ করতে হলে চ্যানেলে জয়েন "
                     f"রিকোয়েস্ট দিন। রিকোয়েস্ট দিলেই মেসেজ করতে পারবেন।"
-                ),
+                )
+            else:
+                _fj_text = (
+                    f"🔒 {mention}, মেসেজ করতে হলে আগে চ্যানেলে জয়েন করুন।"
+                )
+            sent = await context.bot.send_message(
+                chat_id=msg.chat.id,
+                text=_fj_text,
                 parse_mode=ParseMode.HTML,
                 reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
             )
@@ -973,7 +989,7 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
         now_ts = time.time()
-        last = last_link_time.get(user.id, 0)
+        last = last_link_time.get((msg.chat.id, user.id), 0)
         wait = LINK_COOLDOWN - (now_ts - last)
         if wait > 0:
             try:
@@ -999,7 +1015,7 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     parse_mode=ParseMode.HTML,
                 )
             return
-        last_link_time[user.id] = now_ts
+        last_link_time[(msg.chat.id, user.id)] = now_ts
         return
 
     # গ্রুপ কিনতে চাইলে উত্তর দাও — সবার শেষে, যাতে "buy/price" লিখে
