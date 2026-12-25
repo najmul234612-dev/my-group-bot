@@ -131,14 +131,14 @@ BAD_WORDS = [
 BUY_WORDS = ["কিনতে", "কিনব", "কিনতে চাই", "buy", "price", "দাম", "কত টাকা"]
 
 # ওয়ার্নিং গোনা (user_id -> সংখ্যা)
-warnings: dict[int, int] = {}
+warnings: dict[tuple, int] = {}  # (chat_id, user_id) — প্রতিটা গ্রুপে আলাদা হিসাব
 
 # ফ্লাড কন্ট্রোল: ১০ সেকেন্ডে ৫টার বেশি মেসেজ হলে ওয়ার্নিং
 # (মেমোরিতে থাকে — Render ঘুম থেকে উঠলে/রিস্টার্ট হলে গোনা নতুন করে শুরু হয়)
 FLOOD_LIMIT = 5
 FLOOD_WINDOW = 10
-message_times: dict[int, deque] = defaultdict(deque)
-flood_cooldown_until: dict[int, float] = {}
+message_times: dict[tuple, deque] = defaultdict(deque)  # (chat_id, user_id)
+flood_cooldown_until: dict[tuple, float] = {}  # (chat_id, user_id)
 
 # লিংক নিয়ম: একজন মেম্বার ১০ মিনিটে মাত্র একবার লিংক দিতে পারবে।
 # সাধারণ মেসেজে কোনো বাধা নেই — শুধু লিংকের জন্য এই অপেক্ষা।
@@ -147,9 +147,9 @@ LINK_COOLDOWN = 10 * 60  # ১০ মিনিট, সেকেন্ডে
 # (গ্রুপের ID, user_id) -> শেষ লিংক দেওয়ার সময়।
 # প্রতিটা গ্রুপের হিসাব আলাদা — এক গ্রুপে লিংক দিলে অন্য গ্রুপে অপেক্ষা করতে হবে না।
 last_link_time: dict[tuple, float] = {}
-link_notice_until: dict[int, float] = {}
-forward_notice_until: dict[int, float] = {}
-long_notice_until: dict[int, float] = {}
+link_notice_until: dict[tuple, float] = {}  # (chat_id, user_id)
+forward_notice_until: dict[tuple, float] = {}  # (chat_id, user_id)
+long_notice_until: dict[tuple, float] = {}  # (chat_id, user_id)
 
 # মেসেজের সর্বোচ্চ দৈর্ঘ্য: ২০০ অক্ষরের বেশি লিখলে অটো ডিলিট
 # (অ্যাডমিনদের জন্য এই নিয়ম নেই)
@@ -322,8 +322,9 @@ async def _send_notice(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: s
 async def give_warning(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: int, reason: str, name: str = ""):
     """ওয়ার্নিং দাও; ৩ বার হলে ১ ঘণ্টা মিউট করো।"""
     stats["warnings"] += 1
-    warnings[user_id] = warnings.get(user_id, 0) + 1
-    count = warnings[user_id]
+    warn_key = (update.effective_chat.id, user_id)
+    warnings[warn_key] = warnings.get(warn_key, 0) + 1
+    count = warnings[warn_key]
     name = name or (update.effective_user.first_name if update.effective_user else None) or "বন্ধু"
 
     if count >= 3:
@@ -333,7 +334,7 @@ async def give_warning(update: Update, context: ContextTypes.DEFAULT_TYPE, user_
                 ChatPermissions(can_send_messages=False),
                 until_date=datetime.now(timezone.utc) + timedelta(hours=1),
             )
-            warnings[user_id] = 0
+            warnings[warn_key] = 0
             # reply নয়, সরাসরি মেসেজ — মূল মেসেজটা মুছে ফেলা হয়ে থাকতে পারে,
             # মুছে ফেলা মেসেজে reply দিলে Telegram পাঠাতে দেয় না
             await _send_notice(
@@ -848,8 +849,8 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             logger.warning("forward delete failed: %s", e)
             return
         now_ts = time.time()
-        if now_ts >= forward_notice_until.get(user.id, 0):
-            forward_notice_until[user.id] = now_ts + 60
+        if now_ts >= forward_notice_until.get((msg.chat.id, user.id), 0):
+            forward_notice_until[(msg.chat.id, user.id)] = now_ts + 60
             name = html.escape(user.first_name or "বন্ধু")
             mention = f'<a href="tg://user?id={user.id}">{name}</a>'
             await _send_notice(
@@ -870,8 +871,8 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             logger.warning("long delete failed: %s", e)
             return
         now_ts = time.time()
-        if now_ts >= long_notice_until.get(user.id, 0):
-            long_notice_until[user.id] = now_ts + 60
+        if now_ts >= long_notice_until.get((msg.chat.id, user.id), 0):
+            long_notice_until[(msg.chat.id, user.id)] = now_ts + 60
             name = html.escape(user.first_name or "বন্ধু")
             mention = f'<a href="tg://user?id={user.id}">{name}</a>'
             await _send_notice(
@@ -885,12 +886,12 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # ০. ফ্লাড: ১০ সেকেন্ডে ৫টার বেশি মেসেজ
     now = time.monotonic()
-    times = message_times[user.id]
+    times = message_times[(msg.chat.id, user.id)]
     times.append(now)
     while times and now - times[0] > FLOOD_WINDOW:
         times.popleft()
-    if len(times) > FLOOD_LIMIT and now >= flood_cooldown_until.get(user.id, 0):
-        flood_cooldown_until[user.id] = now + 60
+    if len(times) > FLOOD_LIMIT and now >= flood_cooldown_until.get((msg.chat.id, user.id), 0):
+        flood_cooldown_until[(msg.chat.id, user.id)] = now + 60
         times.clear()
         try:
             await msg.delete()
@@ -988,6 +989,27 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode=ParseMode.HTML,
             )
             return
+        # লিংক দিলে শুধু লিংকই থাকবে, সাথে কোনো লেখা নয়।
+        # লেখা লিখলে শুধু লেখা — লিংক আর লেখা একসাথে চলবে না।
+        rest = LINK_RE.sub(" ", text)
+        rest = re.sub(r"\S*\.\S+", " ", rest)  # ডোমেইন জাতীয় বাকি অংশ
+        if any(ch.isalpha() for ch in rest):
+            try:
+                await msg.delete()
+                stats["links_deleted"] += 1
+            except Exception as e:
+                logger.warning("delete failed: %s", e)
+                return
+            name = html.escape(user.first_name or "বন্ধু")
+            mention = f'<a href="tg://user?id={user.id}">{name}</a>'
+            await _send_notice(
+                context,
+                msg.chat.id,
+                f"🔗 {mention}, লিংক দিলে শুধু লিংক দিন, সাথে লেখা নয়। "
+                f"লেখা লিখলে শুধু লেখা দিন।",
+                parse_mode=ParseMode.HTML,
+            )
+            return
         now_ts = time.time()
         last = last_link_time.get((msg.chat.id, user.id), 0)
         wait = LINK_COOLDOWN - (now_ts - last)
@@ -999,8 +1021,8 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 logger.warning("delete failed: %s", e)
                 return
             # একই জনকে বারবার জানিয়ে গ্রুপ ভরাবে না — মিনিটে একবার নোটিশ
-            if now_ts >= link_notice_until.get(user.id, 0):
-                link_notice_until[user.id] = now_ts + 60
+            if now_ts >= link_notice_until.get((msg.chat.id, user.id), 0):
+                link_notice_until[(msg.chat.id, user.id)] = now_ts + 60
                 mins = int(wait // 60) + 1
                 name = html.escape(user.first_name or "বন্ধু")
                 mention = f'<a href="tg://user?id={user.id}">{name}</a>'
