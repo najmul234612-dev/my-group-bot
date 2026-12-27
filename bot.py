@@ -140,7 +140,8 @@ FLOOD_WINDOW = 10
 message_times: dict[tuple, deque] = defaultdict(deque)  # (chat_id, user_id)
 flood_cooldown_until: dict[tuple, float] = {}  # (chat_id, user_id)
 
-# লিংক নিয়ম: একজন মেম্বার ১০ মিনিটে মাত্র একবার লিংক দিতে পারবে।
+# লিংক নিয়ম: টাইমিং নেই — যতবার খুশি লিংক দেওয়া যাবে,
+# তবে এক মেসেজে একটি লিংক, সাথে লেখা নয়।
 # সাধারণ মেসেজে কোনো বাধা নেই — শুধু লিংকের জন্য এই অপেক্ষা।
 # (মেমোরিতে থাকে — Render রিস্টার্ট হলে গোনা নতুন করে শুরু হয়)
 LINK_COOLDOWN = 10 * 60  # ১০ মিনিট, সেকেন্ডে
@@ -163,7 +164,7 @@ def _rules_lines() -> list[str]:
             "মেসেজ করতে হলে আগে জয়েন করতে হবে: " + ", ".join(FORCE_JOIN)
         )
     lines += [
-        "লিংক ১০ মিনিটে একবারই দেওয়া যাবে",
+        "এক মেসেজে শুধু একটি লিংক, সাথে লেখা নয়",
         "ফরোয়ার্ড মেসেজ দেওয়া যাবে না (শুধু অ্যাডমিনরা পারবে)",
         "২০০ অক্ষরের বেশি লম্বা মেসেজ দেওয়া যাবে না",
         "একই টেক্সট ৫ বারের বেশি দিলে মিউট (লিংকে মিউট নেই)",
@@ -365,7 +366,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "👋 আমি গ্রুপ ম্যানেজার বট।\n\n"
         "আমাকে গ্রুপে অ্যাডমিন বানালে আমি:\n"
         "✅ নতুন মেম্বারকে স্বাগতম জানাবো\n"
-        "🔗 লিংক ১০ মিনিটে একবার — বেশি দিলে মুছে দেবো\n"
+        "🔗 এক মেসেজে শুধু একটি লিংক, সাথে লেখা নয়\n"
         "↪️ ফরোয়ার্ড মেসেজ মুছে দেবো (শুধু অ্যাডমিনরা পারবে)\n"
         "📏 ২০০ অক্ষরের বেশি লম্বা মেসেজ মুছে দেবো\n"
         "🔁 একই টেক্সট ৫ বারের বেশি দিলে মিউট, লিংক দিলে মিউট হবে না\n"
@@ -767,6 +768,27 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await is_admin(update, user.id):
         return
 
+    # ফরওয়ার্ড একবারে বন্ধ — সাধারণ মেম্বারের ফরওয়ার্ড করা মেসেজ মুছে দাও
+    if msg.forward_origin is not None:
+        try:
+            await msg.delete()
+            stats["forwards_deleted"] += 1
+        except Exception as e:
+            logger.warning("delete failed: %s", e)
+            return
+        now_ts = time.time()
+        if now_ts >= forward_notice_until.get((msg.chat.id, user.id), 0):
+            forward_notice_until[(msg.chat.id, user.id)] = now_ts + 60
+            name = html.escape(user.first_name or "বন্ধু")
+            mention = f'<a href="tg://user?id={user.id}">{name}</a>'
+            await _send_notice(
+                context,
+                msg.chat.id,
+                f"🚫 {mention}, গ্রুপে ফরওয়ার্ড করা মেসেজ দেওয়া যাবে না।",
+                parse_mode=ParseMode.HTML,
+            )
+        return
+
     # ফোর্স জয়েন: চ্যানেল/গ্রুপে জয়েন না থাকলে মেসেজ ডিলিট।
     # তবে যে গ্রুপে জয়েন করতে বলা হচ্ছে, সেই গ্রুপের ভেতরে এই নিয়ম
     # চলবে না — নাহলে ওই গ্রুপে মেসেজ দিতেও চ্যানেলে জয়েন লাগত।
@@ -789,255 +811,6 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             # ওয়েলকামের মতো: গ্রুপে একবারে শুধু একটা নোটিশ থাকবে।
             # নতুন কেউ মেসেজ দিলে আগের নোটিশ মুছে তারটা দেখাবে,
             # আর নোটিশটা ২ মিনিট পর নিজে মুছে যাবে।
-            now_ts = time.time()
-            prev = last_force_notice.get(msg.chat.id)
-            if prev and prev[1] == user.id and now_ts - prev[2] < 60:
-                return  # তার নোটিশটাই এখনো দেখাচ্ছে, আবার পাঠানোর দরকার নেই
-            name = html.escape(user.first_name or "বন্ধু")
-            mention = f'<a href="tg://user?id={user.id}">{name}</a>'
-            buttons = []
-            for ref in missing:
-                if ref.startswith("@"):
-                    buttons.append([InlineKeyboardButton(
-                        f"👉 {ref} এ জয়েন করুন",
-                        url=f"https://t.me/{ref.lstrip('@')}",
-                    )])
-                elif FORCE_JOIN_LINK:
-                    buttons.append([InlineKeyboardButton(
-                        "👉 চ্যানেলে জয়েন রিকোয়েস্ট দিন",
-                        url=FORCE_JOIN_LINK,
-                    )])
-            _need_join = any(r.startswith("@") for r in missing)
-            _need_req = any(not r.startswith("@") for r in missing)
-            if _need_join and _need_req:
-                _fj_text = (
-                    f"🔒 {mention}, মেসেজ করতে হলে দুটোতেই জয়েন করতে হবে — "
-                    f"একটাতে জয়েন করুন, আরেকটাতে জয়েন রিকোয়েস্ট দিন। "
-                    f"রিকোয়েস্ট দিলেই হবে, approve লাগবে না।"
-                )
-            elif _need_req:
-                _fj_text = (
-                    f"🔒 {mention}, মেসেজ করতে হলে চ্যানেলে জয়েন "
-                    f"রিকোয়েস্ট দিন। রিকোয়েস্ট দিলেই মেসেজ করতে পারবেন।"
-                )
-            else:
-                _fj_text = (
-                    f"🔒 {mention}, মেসেজ করতে হলে আগে চ্যানেলে জয়েন করুন।"
-                )
-            sent = await context.bot.send_message(
-                chat_id=msg.chat.id,
-                text=_fj_text,
-                parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
-            )
-            if prev:
-                try:
-                    await prev[0].delete()
-                except Exception:
-                    pass
-            last_force_notice[msg.chat.id] = (sent, user.id, now_ts)
-            asyncio.create_task(_delete_later(sent, NOTICE_DELETE_AFTER))
-            return
-
-    # ফরোয়ার্ড মেসেজ: শুধু অ্যাডমিনরা ফরোয়ার্ড করতে পারবে,
-    # সাধারণ মেম্বারের ফরোয়ার্ড করা মেসেজ মুছে যাবে
-    if msg.forward_origin is not None:
-        try:
-            await msg.delete()
-            stats["forwards_deleted"] += 1
-        except Exception as e:
-            logger.warning("forward delete failed: %s", e)
-            return
-        now_ts = time.time()
-        if now_ts >= forward_notice_until.get((msg.chat.id, user.id), 0):
-            forward_notice_until[(msg.chat.id, user.id)] = now_ts + 60
-            name = html.escape(user.first_name or "বন্ধু")
-            mention = f'<a href="tg://user?id={user.id}">{name}</a>'
-            await _send_notice(
-                context,
-                msg.chat.id,
-                f"🚫 {mention}, গ্রুপে ফরোয়ার্ড মেসেজ দেওয়া যাবে না। "
-                f"শুধু অ্যাডমিনরা ফরোয়ার্ড করতে পারবে।",
-                parse_mode=ParseMode.HTML,
-            )
-        return
-
-    # লম্বা মেসেজ: ২০০ অক্ষরের বেশি লিখলে অটো ডিলিট
-    if text and len(text) > MAX_MESSAGE_LENGTH:
-        try:
-            await msg.delete()
-            stats["long_deleted"] += 1
-        except Exception as e:
-            logger.warning("long delete failed: %s", e)
-            return
-        now_ts = time.time()
-        if now_ts >= long_notice_until.get((msg.chat.id, user.id), 0):
-            long_notice_until[(msg.chat.id, user.id)] = now_ts + 60
-            name = html.escape(user.first_name or "বন্ধু")
-            mention = f'<a href="tg://user?id={user.id}">{name}</a>'
-            await _send_notice(
-                context,
-                msg.chat.id,
-                f"📏 {mention}, ২০০ অক্ষরের বেশি লম্বা মেসেজ দেওয়া যাবে না। "
-                f"ছোট করে লেখো।",
-                parse_mode=ParseMode.HTML,
-            )
-        return
-
-    # ০. ফ্লাড: ১০ সেকেন্ডে ৫টার বেশি মেসেজ
-    now = time.monotonic()
-    times = message_times[(msg.chat.id, user.id)]
-    times.append(now)
-    while times and now - times[0] > FLOOD_WINDOW:
-        times.popleft()
-    if len(times) > FLOOD_LIMIT and now >= flood_cooldown_until.get((msg.chat.id, user.id), 0):
-        flood_cooldown_until[(msg.chat.id, user.id)] = now + 60
-        times.clear()
-        try:
-            await msg.delete()
-        except Exception as e:
-            logger.warning("flood delete failed: %s", e)
-        await give_warning(update, context, user.id, "পরপর অনেক মেসেজ (ফ্লাড) দেওয়া নিষেধ")
-        return
-
-    # একই টেক্সট বার বার: ১ ঘণ্টার মধ্যে একই লেখা ৫ বারের বেশি দিলে
-    # মিউট। লিংকের মেসেজ এই নিয়মে পড়বে না — লিংক দিলে মিউট হবে না,
-    # লিংকের জন্য শুধু ১০ মিনিটে একবারের নিয়মটা চলবে।
-    if text:
-        entities_all = list(msg.entities or []) + list(msg.caption_entities or [])
-        is_link_msg = bool(LINK_RE.search(text)) or any(
-            e.type in ("url", "text_link") for e in entities_all
-        )
-        norm = " ".join(text.lower().split())
-        if not is_link_msg and len(norm) >= 4:
-            key = (msg.chat.id, user.id, norm)
-            history = [t for t in text_history[key] if now - t < DUPLICATE_WINDOW]
-            history.append(now)
-            text_history[key] = history
-            if len(history) > 5:
-                text_history[key] = []
-                try:
-                    await msg.delete()
-                except Exception as e:
-                    logger.warning("duplicate delete failed: %s", e)
-                until = datetime.now(timezone.utc) + timedelta(minutes=30)
-                try:
-                    await msg.chat.restrict_member(
-                        user.id,
-                        permissions=ChatPermissions(can_send_messages=False),
-                        until_date=until,
-                    )
-                except Exception as e:
-                    logger.warning("duplicate mute failed: %s", e)
-                    return
-                name = html.escape(user.first_name or "বন্ধু")
-                mention = f'<a href="tg://user?id={user.id}">{name}</a>'
-                await _send_notice(
-                    context,
-                    msg.chat.id,
-                    f"🔇 {mention}, একই টেক্সট বারবার দেওয়ায় "
-                    f"৩০ মিনিটের জন্য মিউট করা হলো।",
-                    parse_mode=ParseMode.HTML,
-                )
-                return
-            # পুরনো এন্ট্রি জমে গেলে মেয়াদ শেষগুলো ফেলে দাও
-            if len(text_history) > 5000:
-                expired = [k for k, ts_list in text_history.items()
-                           if not ts_list or now - ts_list[-1] >= DUPLICATE_WINDOW]
-                for k in expired:
-                    del text_history[k]
-
-    # লেখা না থাকলে (শুধু ছবি/স্টিকার) বাকি চেকগুলো লাগবে না
-    if not text:
-        return
-
-    low = text.lower()
-
-    # ২. খারাপ শব্দ থাকলে মুছে ওয়ার্নিং দাও
-    if any(w in low for w in BAD_WORDS):
-        try:
-            await msg.delete()
-        except Exception as e:
-            logger.warning("delete failed: %s", e)
-            return
-        await give_warning(update, context, user.id, "খারাপ ভাষা ব্যবহার করা নিষেধ")
-        return
-
-    # ৩. লিংক: ১০ মিনিটে একবার চলবে, তার আগে আবার দিলে মুছে জানিয়ে দাও
-    #    (সাধারণ মেসেজে এই নিয়ম নেই)
-    entities = list(msg.entities or []) + list(msg.caption_entities or [])
-    has_link = bool(LINK_RE.search(text)) or any(
-        e.type in ("url", "text_link") for e in entities
-    )
-    if has_link:
-        # এক মেসেজে শুধু একটা লিংক — একসাথে অনেকগুলো দিলে মুছে দাও
-        url_entities = [e for e in entities if e.type in ("url", "text_link")]
-        link_count = len(url_entities) if url_entities else len(LINK_RE.findall(text))
-        if link_count > 1:
-            try:
-                await msg.delete()
-                stats["links_deleted"] += 1
-            except Exception as e:
-                logger.warning("delete failed: %s", e)
-                return
-            name = html.escape(user.first_name or "বন্ধু")
-            mention = f'<a href="tg://user?id={user.id}">{name}</a>'
-            await _send_notice(
-                context,
-                msg.chat.id,
-                f"🔗 {mention}, শুধুমাত্র একটি লিংক শেয়ার করুন।",
-                parse_mode=ParseMode.HTML,
-            )
-            return
-        # লিংক দিলে শুধু লিংকই থাকবে, সাথে কোনো লেখা নয়।
-        # লেখা লিখলে শুধু লেখা — লিংক আর লেখা একসাথে চলবে না।
-        rest = LINK_RE.sub(" ", text)
-        rest = re.sub(r"\S*\.\S+", " ", rest)  # ডোমেইন জাতীয় বাকি অংশ
-        if any(ch.isalpha() for ch in rest):
-            try:
-                await msg.delete()
-                stats["links_deleted"] += 1
-            except Exception as e:
-                logger.warning("delete failed: %s", e)
-                return
-            name = html.escape(user.first_name or "বন্ধু")
-            mention = f'<a href="tg://user?id={user.id}">{name}</a>'
-            await _send_notice(
-                context,
-                msg.chat.id,
-                f"🔗 {mention}, লিংক দিলে শুধু লিংক দিন, সাথে লেখা নয়। "
-                f"লেখা লিখলে শুধু লেখা দিন।",
-                parse_mode=ParseMode.HTML,
-            )
-            return
-        now_ts = time.time()
-        last = last_link_time.get((msg.chat.id, user.id), 0)
-        wait = LINK_COOLDOWN - (now_ts - last)
-        if wait > 0:
-            try:
-                await msg.delete()
-                stats["links_deleted"] += 1
-            except Exception as e:
-                logger.warning("delete failed: %s", e)
-                return
-            # একই জনকে বারবার জানিয়ে গ্রুপ ভরাবে না — মিনিটে একবার নোটিশ
-            if now_ts >= link_notice_until.get((msg.chat.id, user.id), 0):
-                link_notice_until[(msg.chat.id, user.id)] = now_ts + 60
-                mins = int(wait // 60) + 1
-                name = html.escape(user.first_name or "বন্ধু")
-                mention = f'<a href="tg://user?id={user.id}">{name}</a>'
-                # reply নয়, সরাসরি মেসেজ — লিংকের মেসেজটা মুছে ফেলা হয়েছে,
-                # মুছে ফেলা মেসেজে reply দিলে Telegram পাঠাতে দেয় না
-                await _send_notice(
-                    context,
-                    msg.chat.id,
-                    f"⏳ {mention}, ১০ মিনিটে একবারই লিংক দেওয়া যাবে। "
-                    f"আর প্রায় {mins} মিনিট পর আবার লিংক দিতে পারবে। "
-                    f"সাধারণ মেসেজ যত খুশি দাও, তাতে বাধা নেই।",
-                    parse_mode=ParseMode.HTML,
-                )
-            return
-        last_link_time[(msg.chat.id, user.id)] = now_ts
         return
 
     # গ্রুপ কিনতে চাইলে উত্তর দাও — সবার শেষে, যাতে "buy/price" লিখে
