@@ -304,10 +304,11 @@ async def is_admin(update: Update, user_id: int) -> bool:
 last_notice: dict[int, object] = {}
 
 
-async def _send_notice(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str, parse_mode=None):
+async def _send_notice(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str, parse_mode=None, reply_markup=None):
     """গ্রুপে নোটিশ পাঠাও — ওয়েলকামের মতো একবারে একটাই থাকবে।"""
     sent = await context.bot.send_message(
         chat_id=chat_id, text=text, parse_mode=parse_mode,
+        reply_markup=reply_markup,
     )
     prev = last_notice.get(chat_id)
     if prev is not None:
@@ -811,7 +812,29 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             # ওয়েলকামের মতো: গ্রুপে একবারে শুধু একটা নোটিশ থাকবে।
             # নতুন কেউ মেসেজ দিলে আগের নোটিশ মুছে তারটা দেখাবে,
             # আর নোটিশটা ২ মিনিট পর নিজে মুছে যাবে।
-        return
+            name = html.escape(user.first_name or "বন্ধু")
+            mention = f'<a href="tg://user?id={user.id}">{name}</a>'
+            buttons = []
+            for ref in missing:
+                if ref.startswith("@"):
+                    buttons.append([InlineKeyboardButton(
+                        f"👉 {ref} জয়েন করুন",
+                        url=f"https://t.me/{ref.lstrip('@')}",
+                    )])
+                elif FORCE_JOIN_LINK:
+                    buttons.append([InlineKeyboardButton(
+                        "👉 চ্যানেলে জয়েন রিকোয়েস্ট দিন",
+                        url=FORCE_JOIN_LINK,
+                    )])
+            await _send_notice(
+                context,
+                msg.chat.id,
+                f"🔒 {mention}, মেসেজ করতে হলে আগে নিচের চ্যানেলে জয়েন করুন, "
+                f"তারপর আবার মেসেজ দিন।",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
+            )
+            return
 
     # গ্রুপ কিনতে চাইলে উত্তর দাও — সবার শেষে, যাতে "buy/price" লিখে
     # কেউ লিংক বা গালির নিয়ম এড়াতে না পারে
@@ -880,6 +903,7 @@ async def delete_command_message(update: Update, context: ContextTypes.DEFAULT_T
         pass
 
 
+
 def main():
     if not BOT_TOKEN:
         raise SystemExit("BOT_TOKEN দেওয়া হয়নি — Render-এর Environment-এ বসাও।")
@@ -921,6 +945,7 @@ def main():
             port=PORT,
             url_path="webhook",
             webhook_url=WEBHOOK_URL.rstrip("/") + "/webhook",
+            allowed_updates=Update.ALL_TYPES,
         )
     else:
         # WEBHOOK_URL না থাকলে polling (নিজের কম্পিউটারে চালানোর জন্য)
