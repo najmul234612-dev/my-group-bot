@@ -140,7 +140,7 @@ FLOOD_WINDOW = 10
 message_times: dict[tuple, deque] = defaultdict(deque)  # (chat_id, user_id)
 flood_cooldown_until: dict[tuple, float] = {}  # (chat_id, user_id)
 
-# লিংক নিয়ম: টাইমিং নেই — যতবার খুশি লিংক দেওয়া যাবে,
+# লিংক নিয়ম: শুধু টেলিগ্রাম লিংক, ১০ মিনিটে একবার,
 # তবে এক মেসেজে একটি লিংক, সাথে লেখা নয়।
 # সাধারণ মেসেজে কোনো বাধা নেই — শুধু লিংকের জন্য এই অপেক্ষা।
 # (মেমোরিতে থাকে — Render রিস্টার্ট হলে গোনা নতুন করে শুরু হয়)
@@ -164,7 +164,7 @@ def _rules_lines() -> list[str]:
             "মেসেজ করতে হলে আগে জয়েন করতে হবে: " + ", ".join(FORCE_JOIN)
         )
     lines += [
-        "শুধু টেলিগ্রাম লিংক শেয়ার করা যাবে, এক মেসেজে একটি, সাথে লেখা নয়",
+        "শুধু টেলিগ্রাম লিংক, ১০ মিনিটে একবার, এক মেসেজে একটি, সাথে লেখা নয়",
         "ফরোয়ার্ড মেসেজ দেওয়া যাবে না (শুধু অ্যাডমিনরা পারবে)",
         "২০০ অক্ষরের বেশি লম্বা মেসেজ দেওয়া যাবে না",
         "একই টেক্সট ৫ বারের বেশি দিলে মিউট (লিংকে মিউট নেই)",
@@ -904,6 +904,19 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"লেখা লিখলে শুধু লেখা দিন।"
             )
             return
+        # লিংক ১০ মিনিটে একবার (প্রতিটা গ্রুপে আলাদা হিসাব)
+        now_ts = time.time()
+        key = (msg.chat.id, user.id)
+        last = last_link_time.get(key, 0)
+        if now_ts - last < LINK_COOLDOWN:
+            wait = int((LINK_COOLDOWN - (now_ts - last)) // 60) + 1
+            stats["links_deleted"] += 1
+            await _delete_with_notice(
+                f"⏳ {mention}, লিংক ১০ মিনিটে একবার দেওয়া যাবে। "
+                f"আর প্রায় {wait} মিনিট অপেক্ষা করুন।"
+            )
+            return
+        last_link_time[key] = now_ts
         return
 
     # একই লেখা ১ ঘণ্টায় ৫ বারের বেশি দিলে ৩০ মিনিট মিউট
