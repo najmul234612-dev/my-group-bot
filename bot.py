@@ -164,7 +164,7 @@ def _rules_lines() -> list[str]:
             "মেসেজ করতে হলে আগে জয়েন করতে হবে: " + ", ".join(FORCE_JOIN)
         )
     lines += [
-        "এক মেসেজে শুধু একটি লিংক, সাথে লেখা নয়",
+        "শুধু টেলিগ্রাম লিংক শেয়ার করা যাবে, এক মেসেজে একটি, সাথে লেখা নয়",
         "ফরোয়ার্ড মেসেজ দেওয়া যাবে না (শুধু অ্যাডমিনরা পারবে)",
         "২০০ অক্ষরের বেশি লম্বা মেসেজ দেওয়া যাবে না",
         "একই টেক্সট ৫ বারের বেশি দিলে মিউট (লিংকে মিউট নেই)",
@@ -833,6 +833,106 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"তারপর আবার মেসেজ দিন।",
                 parse_mode=ParseMode.HTML,
                 reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
+            )
+            return
+
+
+    low = text.lower()
+    name = html.escape(user.first_name or "বন্ধু")
+    mention = f'<a href="tg://user?id={user.id}">{name}</a>'
+
+    async def _delete_with_notice(notice):
+        try:
+            await msg.delete()
+        except Exception as e:
+            logger.warning("delete failed: %s", e)
+            return False
+        await _send_notice(context, msg.chat.id, notice, parse_mode=ParseMode.HTML)
+        return True
+
+    # ২০০ অক্ষরের বেশি মেসেজ নয়
+    if len(text) > MAX_MESSAGE_LENGTH:
+        stats["long_deleted"] = stats.get("long_deleted", 0) + 1
+        await _delete_with_notice(
+            f"✂️ {mention}, ২০০ অক্ষরের বেশি মেসেজ দেওয়া যাবে না।"
+        )
+        return
+
+    # খারাপ শব্দ
+    if any(w in low for w in BAD_WORDS):
+        try:
+            await msg.delete()
+        except Exception:
+            return
+        await give_warning(update, context, user.id, "খারাপ ভাষা ব্যবহার করা নিষেধ")
+        return
+
+    # লিংক: শুধু টেলিগ্রাম লিংক চলবে, এক মেসেজে একটি, সাথে লেখা নয়
+    entities = list(msg.entities or []) + list(msg.caption_entities or [])
+    urls = []
+    for e in entities:
+        if e.type == "url":
+            urls.append(text[e.offset:e.offset + e.length])
+        elif e.type == "text_link" and e.url:
+            urls.append(e.url)
+    if not urls:
+        urls = re.findall(r"(?:https?://|www\.)\S+|(?:t\.me|telegram\.me)/\S+", text, re.IGNORECASE)
+    if urls:
+        if len(urls) > 1:
+            stats["links_deleted"] += 1
+            await _delete_with_notice(
+                f"🔗 {mention}, শুধুমাত্র একটি লিংক শেয়ার করুন।"
+            )
+            return
+        url = urls[0].lower()
+        is_telegram = bool(re.match(
+            r"(https?://)?(www\.)?(t\.me|telegram\.me|telegram\.dog)/", url
+        )) or url.startswith("tg://")
+        if not is_telegram:
+            stats["links_deleted"] += 1
+            await _delete_with_notice(
+                f"🔗 {mention}, শুধু টেলিগ্রাম লিংক শেয়ার করা যাবে। "
+                f"অন্য লিংক দেওয়া যাবে না।"
+            )
+            return
+        rest = text.replace(urls[0], " ")
+        rest = re.sub(r"\S*\.\S+", " ", rest)
+        if any(ch.isalpha() for ch in rest):
+            stats["links_deleted"] += 1
+            await _delete_with_notice(
+                f"🔗 {mention}, লিংক দিলে শুধু লিংক দিন, সাথে লেখা নয়। "
+                f"লেখা লিখলে শুধু লেখা দিন।"
+            )
+            return
+        return
+
+    # একই লেখা ১ ঘণ্টায় ৫ বারের বেশি দিলে ৩০ মিনিট মিউট
+    if text:
+        now_ts = time.time()
+        key = (msg.chat.id, user.id, text)
+        hist = [t for t in text_history[key] if now_ts - t < DUPLICATE_WINDOW]
+        hist.append(now_ts)
+        text_history[key] = hist
+        if len(hist) > 5:
+            text_history[key] = []
+            try:
+                await msg.delete()
+            except Exception:
+                pass
+            until = datetime.now(timezone.utc) + timedelta(minutes=30)
+            try:
+                await msg.chat.restrict_member(
+                    user.id,
+                    permissions=ChatPermissions(can_send_messages=False),
+                    until_date=until,
+                )
+            except Exception as e:
+                logger.warning("duplicate mute failed: %s", e)
+                return
+            await _send_notice(
+                context, msg.chat.id,
+                f"🔇 {mention}, একই লেখা বারবার দেওয়ায় ৩০ মিনিট মিউট করা হলো।",
+                parse_mode=ParseMode.HTML,
             )
             return
 
