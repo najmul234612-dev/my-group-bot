@@ -193,6 +193,7 @@ def _find_urls(text, entities):
         _add(match)
     return urls
 forward_notice_until: dict[tuple, float] = {}  # (chat_id, user_id)
+forward_warnings: dict[tuple, int] = {}  # (chat_id, user_id) ফরওয়ার্ড ওয়ার্নিং গোনা
 long_notice_until: dict[tuple, float] = {}  # (chat_id, user_id)
 
 # মেসেজের সর্বোচ্চ দৈর্ঘ্য: ২০০ অক্ষরের বেশি লিখলে অটো ডিলিট
@@ -793,15 +794,35 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if msg.chat.type not in ("group", "supergroup"):
         return
-    if not msg.from_user:
-        return  # অ্যানোনিমাস অ্যাডমিন/চ্যানেল পোস্ট — হিসাবের বাইরে রাখো
     # অ্যানোনিমাস অ্যাডমিন হিসেবে পোস্ট করলে মেসেজটা গ্রুপের নামে আসে —
     # ওনার/অ্যাডমিনই লিখছেন, তাই ফোর্স জয়েনসহ কোনো নিয়ম চলবে না
     if msg.sender_chat and msg.sender_chat.id == msg.chat.id:
         known_groups.add(msg.chat.id)
         return
-    if msg.from_user.id == 1087968824:  # GroupAnonymousBot
+    if msg.from_user and msg.from_user.id == 1087968824:  # GroupAnonymousBot
         known_groups.add(msg.chat.id)
+        return
+    # অন্য চ্যানেলের নামে আসা পোস্ট (sender_chat অন্য চ্যানেল) বা
+    # Telegram সার্ভিস অ্যাকাউন্টের পোস্ট: ফরওয়ার্ড/বোতাম থাকলে মুছে দাও।
+    # স্ক্রিনশটের বোতামওয়ালা স্প্যাম এভাবেই ঢুকছিল — প্রেরকের নাম
+    # দেখা যায় না বলে আগের কোড এগুলো ছেড়ে দিত।
+    _channel_post = (
+        (msg.sender_chat and msg.sender_chat.id != msg.chat.id)
+        or not msg.from_user
+        or msg.from_user.id == 777000
+    )
+    if _channel_post:
+        if (
+            msg.forward_origin is not None
+            or getattr(msg, "is_automatic_forward", False)
+            or msg.reply_markup is not None
+            or getattr(msg, "via_bot", None) is not None
+        ):
+            try:
+                await msg.delete()
+                stats["forwards_deleted"] += 1
+            except Exception as e:
+                logger.warning("channel spam delete failed: %s", e)
         return
     known_groups.add(msg.chat.id)  # ব্রডকাস্টের তালিকার জন্য মনে রাখো
     await _rollover(context)
@@ -835,15 +856,37 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             logger.warning("delete failed: %s", e)
             return
-        now_ts = time.time()
-        if now_ts >= forward_notice_until.get((msg.chat.id, user.id), 0):
-            forward_notice_until[(msg.chat.id, user.id)] = now_ts + 60
-            name = html.escape(user.first_name or "বন্ধু")
-            mention = f'<a href="tg://user?id={user.id}">{name}</a>'
+        # ফরওয়ার্ড করলে ওয়ার্নিং গোনা হবে: ৫ বার ওয়ার্নিং, তারপরও
+        # করলে ১ ঘণ্টা মিউট। প্রতিটা গ্রুপে আলাদা হিসাব।
+        name = html.escape(user.first_name or "বন্ধু")
+        mention = f'<a href="tg://user?id={user.id}">{name}</a>'
+        wkey = (msg.chat.id, user.id)
+        forward_warnings[wkey] = forward_warnings.get(wkey, 0) + 1
+        count = forward_warnings[wkey]
+        if count > 5:
+            forward_warnings[wkey] = 0
+            until = datetime.now(timezone.utc) + timedelta(hours=1)
+            try:
+                await msg.chat.restrict_member(
+                    user.id,
+                    permissions=ChatPermissions(can_send_messages=False),
+                    until_date=until,
+                )
+            except Exception as e:
+                logger.warning("forward mute failed: %s", e)
+                return
             await _send_notice(
                 context,
                 msg.chat.id,
-                f"🚫 {mention}, গ্রুপে ফরওয়ার্ড করা মেসেজ দেওয়া যাবে না।",
+                f"🔇 {mention}, বারবার ফরওয়ার্ড করায় ১ ঘণ্টা মিউট করা হলো।",
+                parse_mode=ParseMode.HTML,
+            )
+        else:
+            await _send_notice(
+                context,
+                msg.chat.id,
+                f"🚫 {mention}, গ্রুপে ফরওয়ার্ড করা মেসেজ দেওয়া যাবে না। "
+                f"ওয়ার্নিং {count}/৫ — ৫ বারের পর আবার করলে ১ ঘণ্টা মিউট।",
                 parse_mode=ParseMode.HTML,
             )
         return
