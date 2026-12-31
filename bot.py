@@ -919,7 +919,7 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             for ref in missing:
                 if ref.startswith("@"):
                     buttons.append([InlineKeyboardButton(
-                        f"👉 {ref} জয়েন করুন",
+                        "👉 চ্যানেলে জয়েন করে ভিডিও দেখুন 😁",
                         url=f"https://t.me/{ref.lstrip('@')}",
                     )])
                 elif FORCE_JOIN_LINK:
