@@ -149,6 +149,49 @@ LINK_COOLDOWN = 10 * 60  # ১০ মিনিট, সেকেন্ডে
 # প্রতিটা গ্রুপের হিসাব আলাদা — এক গ্রুপে লিংক দিলে অন্য গ্রুপে অপেক্ষা করতে হবে না।
 last_link_time: dict[tuple, float] = {}
 link_notice_until: dict[tuple, float] = {}  # (chat_id, user_id)
+
+# খালি ডোমেইন আকারে লেখা লিংকও ধরতে হবে — যেমন evil.com বা
+# 1.2.3.4/login — নাহলে টেলিগ্রাম লিংকের পাশে লুকিয়ে হ্যাকিং লিংক
+# ঢুকে যেত। সাধারণ ফাইলের নাম (bot.py) যাতে ধরা না পড়ে, তাই
+# পরিচিত ডোমেইন-শেষের তালিকা ব্যবহার করা হয়েছে।
+_BARE_DOMAIN_RE = re.compile(
+    r"(?:https?://|www\.)\S+"
+    r"|(?:[a-z0-9-]+\.)+(?:com|net|org|io|xyz|site|online|top|info|biz|me|co|gg|"
+    r"link|click|store|app|dev|bd|in|ru|su|cc|tv|pro|live|fun|shop|vip|club|"
+    r"buzz|icu|monster|quest|rest|fit|today|world|space|website|host|tech|"
+    r"digital|agency|solutions|services|group|company|network|systems|"
+    r"email|zone|life|name|mobi|asia|tel|travel|jobs|gov|edu|mil|int)"
+    r"(?:/\S*)?"
+    r"|\b(?:\d{1,3}\.){3}\d{1,3}(?:/\S*)?",
+    re.IGNORECASE,
+)
+
+
+def _find_urls(text, entities):
+    """মেসেজের সব লিংক খুঁজে বের করো — লুকানো লিংক আর খালি
+    ডোমেইন আকারে লেখা লিংকসহ। একই লিংক দুইবার গুনবে না।"""
+    urls = []
+    seen = set()
+
+    def _add(raw):
+        if not raw:
+            return
+        cleaned = raw.strip().rstrip(".,;:!?)]}>\"'")
+        key = cleaned.lower().rstrip("/")
+        if cleaned and key not in seen:
+            seen.add(key)
+            urls.append(cleaned)
+
+    for e in entities or []:
+        if getattr(e, "type", None) == "url":
+            _add(text[e.offset:e.offset + e.length])
+        elif getattr(e, "type", None) == "text_link" and getattr(e, "url", None):
+            _add(e.url)
+    # লেখার ভেতরেও খোঁজো: entity-তে ধরা না পড়া খালি ডোমেইন,
+    # আর টেলিগ্রাম লিংকের পাশে লুকানো দ্বিতীয় লিংক ধরার জন্য।
+    for match in _BARE_DOMAIN_RE.findall(text or ""):
+        _add(match)
+    return urls
 forward_notice_until: dict[tuple, float] = {}  # (chat_id, user_id)
 long_notice_until: dict[tuple, float] = {}  # (chat_id, user_id)
 
@@ -742,7 +785,10 @@ async def on_private_forward(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """গ্রুপের প্রতিটা মেসেজ দেখে স্প্যাম/গালি/কেনার কথা ধরো।"""
-    msg = update.message
+    # এডিট করা মেসেজও চেক করতে হবে — নাহলে আগে সাধারণ লেখা দিয়ে
+    # পরে এডিট করে হ্যাকিং লিংক বসিয়ে দেওয়া যেত।
+    is_edited = update.edited_message is not None
+    msg = update.message or update.edited_message
     if not msg:
         return
     if msg.chat.type not in ("group", "supergroup"):
@@ -769,8 +815,20 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await is_admin(update, user.id):
         return
 
-    # ফরওয়ার্ড একবারে বন্ধ — সাধারণ মেম্বারের ফরওয়ার্ড করা মেসেজ মুছে দাও
-    if msg.forward_origin is not None:
+    # ফরওয়ার্ড একবারে বন্ধ — সাধারণ মেম্বারের ফরওয়ার্ড করা মেসেজ মুছে দাও।
+    # শুধু অ্যাডমিন আর ওনার ফরওয়ার্ড করতে পারবে (উপরে ছাড় দেওয়া আছে)।
+    # বোতামওয়ালা পোস্ট আর অন্য বট দিয়ে পাঠানো মেসেজও মুছে যাবে —
+    # এগুলো দিয়েই স্প্যাম ঢোকে।
+    _is_forward = (
+        msg.forward_origin is not None
+        or getattr(msg, "forward_date", None) is not None
+        or getattr(msg, "is_automatic_forward", False)
+    )
+    _is_spam_post = (
+        msg.reply_markup is not None
+        or getattr(msg, "via_bot", None) is not None
+    )
+    if _is_forward or _is_spam_post:
         try:
             await msg.delete()
             stats["forwards_deleted"] += 1
@@ -869,14 +927,7 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # লিংক: শুধু টেলিগ্রাম লিংক চলবে, এক মেসেজে একটি, সাথে লেখা নয়
     entities = list(msg.entities or []) + list(msg.caption_entities or [])
-    urls = []
-    for e in entities:
-        if e.type == "url":
-            urls.append(text[e.offset:e.offset + e.length])
-        elif e.type == "text_link" and e.url:
-            urls.append(e.url)
-    if not urls:
-        urls = re.findall(r"(?:https?://|www\.)\S+|(?:t\.me|telegram\.me)/\S+", text, re.IGNORECASE)
+    urls = _find_urls(text, entities)
     if urls:
         if len(urls) > 1:
             stats["links_deleted"] += 1
@@ -904,7 +955,10 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"লেখা লিখলে শুধু লেখা দিন।"
             )
             return
-        # লিংক ১০ মিনিটে একবার (প্রতিটা গ্রুপে আলাদা হিসাব)
+        # লিংক ১০ মিনিটে একবার (প্রতিটা গ্রুপে আলাদা হিসাব)।
+        # নিজের বৈধ লিংক-মেসেজ এডিট করলে এই অপেক্ষা চলবে না।
+        if is_edited:
+            return
         now_ts = time.time()
         key = (msg.chat.id, user.id)
         last = last_link_time.get(key, 0)
@@ -920,7 +974,8 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # একই লেখা ১ ঘণ্টায় ৫ বারের বেশি দিলে ৩০ মিনিট মিউট
-    if text:
+    # (এডিট করা মেসেজ এই হিসাবে ধরবে না)
+    if text and not is_edited:
         now_ts = time.time()
         key = (msg.chat.id, user.id, text)
         hist = [t for t in text_history[key] if now_ts - t < DUPLICATE_WINDOW]
