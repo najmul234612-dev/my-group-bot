@@ -194,6 +194,7 @@ def _find_urls(text, entities):
     return urls
 forward_notice_until: dict[tuple, float] = {}  # (chat_id, user_id)
 forward_warnings: dict[tuple, int] = {}  # (chat_id, user_id) ফরওয়ার্ড ওয়ার্নিং গোনা
+force_join_warnings: dict[tuple, int] = {}  # (chat_id, user_id) ফোর্স-জয়েন ওয়ার্নিং গোনা
 long_notice_until: dict[tuple, float] = {}  # (chat_id, user_id)
 
 # মেসেজের সর্বোচ্চ দৈর্ঘ্য: ২০০ অক্ষরের বেশি লিখলে অটো ডিলিট
@@ -226,9 +227,16 @@ def _numbered_rules() -> str:
 
 
 def _welcome_text(name: str) -> str:
+    join_line = ""
+    if FORCE_JOIN:
+        join_line = (
+            "🔒 মেসেজ করতে হলে আগে নিচের বোতামে চাপ দিয়ে "
+            "চ্যানেলে জয়েন করুন, তারপর গ্রুপে মেসেজ দিন।\n\n"
+        )
     return (
         f"👋 স্বাগতম {name}!\n\n"
-        "🔥 কম দামে আমাদের নিজস্ব গ্রুপ কিনুন!\n\n"
+        + join_line
+        + "🔥 কম দামে আমাদের নিজস্ব গ্রুপ কিনুন!\n\n"
         "💎 সরাসরি এডমিনের কাছ থেকে।\n"
         "🛡️ সাথে পাচ্ছেন লাইফটাইম সার্ভিস।\n\n"
         "📩 নিতে ইনবক্স করুন 👇\n"
@@ -705,9 +713,22 @@ async def welcome(update: Update, context: ContextTypes.DEFAULT_TYPE):
         name = html.escape(member.first_name or "বন্ধু")
         # মেনশন: নামে চাপ দিলে ওই মেম্বারের প্রোফাইল খুলবে, নোটিফিকেশনও যাবে
         mention = f'<a href="tg://user?id={member.id}">{name}</a>'
+        _join_buttons = []
+        for ref in FORCE_JOIN:
+            if ref.startswith("@"):
+                _join_buttons.append([InlineKeyboardButton(
+                    "👉 চ্যানেলে জয়েন করে ভিডিও দেখুন 😁",
+                    url=f"https://t.me/{ref.lstrip('@')}",
+                )])
+            elif FORCE_JOIN_LINK:
+                _join_buttons.append([InlineKeyboardButton(
+                    "👉 চ্যানেলে জয়েন রিকোয়েস্ট দিন",
+                    url=FORCE_JOIN_LINK,
+                )])
         sent = await update.message.reply_text(
             _welcome_text(mention),
             parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(_join_buttons) if _join_buttons else None,
         )
         # আগের ওয়েলকাম মেসেজ থাকলে মুছে দাও — শুধু নতুন জনেরটাই থাকবে
         chat_id = update.effective_chat.id
@@ -812,17 +833,15 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         or msg.from_user.id == 777000
     )
     if _channel_post:
-        if (
-            msg.forward_origin is not None
-            or getattr(msg, "is_automatic_forward", False)
-            or msg.reply_markup is not None
-            or getattr(msg, "via_bot", None) is not None
-        ):
-            try:
-                await msg.delete()
-                stats["forwards_deleted"] += 1
-            except Exception as e:
-                logger.warning("channel spam delete failed: %s", e)
+        # চ্যানেলের নামে আসা সব পোস্টই মুছবে — ফরওয়ার্ড/বোতাম ছাড়া
+        # সাধারণ লেখা বা লিংক দিলেও। নাহলে চ্যানেলের নামে পোস্ট করে
+        # লিংক ও ফোর্স জয়েনের সব নিয়ম এড়ানো যেত। গ্রুপের নিজের
+        # নামে (অ্যানোনিমাস অ্যাডমিন) পোস্ট উপরে আগেই ছাড় পেয়েছে।
+        try:
+            await msg.delete()
+            stats["forwards_deleted"] += 1
+        except Exception as e:
+            logger.warning("channel spam delete failed: %s", e)
         return
     known_groups.add(msg.chat.id)  # ব্রডকাস্টের তালিকার জন্য মনে রাখো
     await _rollover(context)
@@ -903,6 +922,9 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for ref in FORCE_JOIN:
             if not await _is_member_of(context, ref, user.id):
                 missing.append(ref)
+        if not missing:
+            # জয়েন করে ফেললে আগের ওয়ার্নিং হিসাব মুছে যাবে।
+            force_join_warnings.pop((msg.chat.id, user.id), None)
         if missing:
             try:
                 await msg.delete()
@@ -910,6 +932,12 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception as e:
                 logger.warning("force join delete failed: %s", e)
                 return
+            # জয়েন না করে মেসেজ দিলে ওয়ার্নিং গোনা হবে: ৫ বার
+            # ওয়ার্নিং, তারপরও দিলে ১ ঘণ্টা মিউট। প্রতিটা গ্রুপে
+            # আলাদা হিসাব।
+            wkey = (msg.chat.id, user.id)
+            force_join_warnings[wkey] = force_join_warnings.get(wkey, 0) + 1
+            fj_count = force_join_warnings[wkey]
             # ওয়েলকামের মতো: গ্রুপে একবারে শুধু একটা নোটিশ থাকবে।
             # নতুন কেউ মেসেজ দিলে আগের নোটিশ মুছে তারটা দেখাবে,
             # আর নোটিশটা ২ মিনিট পর নিজে মুছে যাবে।
@@ -927,14 +955,37 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         "👉 চ্যানেলে জয়েন রিকোয়েস্ট দিন",
                         url=FORCE_JOIN_LINK,
                     )])
-            await _send_notice(
-                context,
-                msg.chat.id,
-                f"🔒 {mention}, মেসেজ করতে হলে আগে নিচের চ্যানেলে জয়েন করুন, "
-                f"তারপর আবার মেসেজ দিন।",
-                parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
-            )
+            if fj_count > 5:
+                force_join_warnings[wkey] = 0
+                until = datetime.now(timezone.utc) + timedelta(hours=1)
+                try:
+                    await msg.chat.restrict_member(
+                        user.id,
+                        permissions=ChatPermissions(can_send_messages=False),
+                        until_date=until,
+                    )
+                except Exception as e:
+                    logger.warning("force join mute failed: %s", e)
+                    return
+                await _send_notice(
+                    context,
+                    msg.chat.id,
+                    f"🔇 {mention}, চ্যানেলে জয়েন না করে বারবার মেসেজ "
+                    f"দেওয়ায় ১ ঘণ্টা মিউট করা হলো। আগে নিচের চ্যানেলে "
+                    f"জয়েন করুন।",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
+                )
+            else:
+                await _send_notice(
+                    context,
+                    msg.chat.id,
+                    f"🔒 {mention}, মেসেজ করতে হলে আগে নিচের চ্যানেলে জয়েন করুন, "
+                    f"তারপর আবার মেসেজ দিন। ওয়ার্নিং {fj_count}/৫ — "
+                    f"৫ বারের পর আবার দিলে ১ ঘণ্টা মিউট।",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
+                )
             return
 
 
