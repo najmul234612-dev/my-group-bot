@@ -757,11 +757,20 @@ async def hide_left(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def on_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """জয়েন রিকোয়েস্ট এলে মনে রাখো — রিকোয়েস্ট দিলেই সে মেসেজ করতে পারবে।"""
+    """জয়েন রিকোয়েস্ট এলেই অটো অ্যাপ্রুভ করো (সব গ্রুপ/চ্যানেলে)।
+
+    বটের অ্যাডমিন পারমিশনে Invite Users চালু থাকতে হবে, নাহলে
+    অ্যাপ্রুভ হবে না। সবাই অ্যাপ্রুভ পাবে — বট ভালো-খারাপ বোঝে না,
+    তবে গ্রুপের স্প্যাম নিয়ম সবার উপর চলবে।
+    """
     req = update.chat_join_request
     if req:
         join_requested.add((req.chat.id, req.from_user.id))
-        logger.info("join request recorded: chat=%s user=%s", req.chat.id, req.from_user.id)
+        try:
+            await req.approve()
+            logger.info("join request approved: chat=%s user=%s", req.chat.id, req.from_user.id)
+        except Exception as e:
+            logger.warning("join request approve failed: %s", e)
 
 
 _reported_channels: set[int] = set()
