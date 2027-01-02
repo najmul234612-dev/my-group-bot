@@ -1161,7 +1161,10 @@ async def autopost_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     if chat.type not in ("group", "supergroup"):
         return
-    if not await is_admin(update, update.effective_user.id):
+    # অ্যানোনিমাস অ্যাডমিন হিসেবে লিখলেও চলবে — ওনার ওভাবেই পোস্ট করেন।
+    _sender_chat = getattr(update.effective_message, "sender_chat", None)
+    _is_anon_admin = _sender_chat is not None and _sender_chat.id == chat.id
+    if not _is_anon_admin and not await is_admin(update, update.effective_user.id):
         return
     known_groups.add(chat.id)
     await _post_auto_link(
