@@ -50,22 +50,17 @@ PORT = int(os.environ.get("PORT", "10000"))
 # গ্রুপের ID জানতে বটকে প্রাইভেটে /groups পাঠাও।
 known_groups: set[int] = set()
 
-# অটো পোস্ট: প্রতি ঘণ্টায় এই মেসেজগুলো ঘুরিয়ে ঘুরিয়ে সব পরিচিত
-# গ্রুপে পোস্ট হবে। কোন ঘণ্টায় কোনটা যাবে তা ঘণ্টার হিসাবেই ঠিক
-# হয়, তাই সার্ভার রিস্টার্ট হলেও ক্রম নষ্ট হয় না।
+# অটো পোস্ট: প্রতি ৩০ মিনিটে এই লিংক দুটো ঘুরিয়ে ঘুরিয়ে সব
+# পরিচিত গ্রুপে পোস্ট হবে। কোন সময়ে কোনটা যাবে তা সময়ের
+# হিসাবেই ঠিক হয়, তাই সার্ভার রিস্টার্ট হলেও ক্রম নষ্ট হয় না।
 AUTO_POSTS = [
-    "https://t.me/+En-El1axSaE4NDY1",
-    "https://t.me/+Skf5Uczw3FtlOWJl",
-    "https://t.me/+NSVmzTa7g_gzMWE9",
-    (
-        "🔥 কম দামে আমাদের নিজস্ব গ্রুপ কিনুন!\n\n"
-        "💎 সরাসরি এডমিনের কাছ থেকে।\n"
-        "🛡️ সাথে পাচ্ছেন লাইফটাইম সার্ভিস।\n\n"
-        "📩 নিতে ইনবক্স করুন 👇\n"
-        "✨ @gurupsells"
-    ),
+    "https://t.me/+4mEnL2gL6u8xZTY1",
+    "https://t.me/+VFXNLEgyqXAzYzQ1",
 ]
-_last_post_hour: int | None = None
+_last_post_slot: int | None = None
+# প্রতিটা গ্রুপের শেষ অটো পোস্ট — নতুনটা এলে আগেরটা মুছে যাবে,
+# যাতে গ্রুপে একবারে একটাই লিংক থাকে।
+last_auto_post: dict[int, object] = {}
 DHAKA = timezone(timedelta(hours=6))
 
 # ফোর্স জয়েন: মেসেজ করতে হলে এই চ্যানেল/গ্রুপে জয়েন থাকতে হবে।
@@ -1114,32 +1109,49 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
 
+def _auto_post_slot(now=None) -> int:
+    """দিনের কোন ৩০-মিনিটের ভাগে আছি (০–৪৭)।"""
+    now = now or datetime.now(DHAKA)
+    return now.hour * 2 + (1 if now.minute >= 30 else 0)
+
+
+async def _post_auto_link(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str):
+    """একটা গ্রুপে লিংক পোস্ট করো, আগের অটো পোস্টটা মুছে দাও।"""
+    sent = await context.bot.send_message(chat_id=chat_id, text=text)
+    prev = last_auto_post.get(chat_id)
+    if prev is not None:
+        try:
+            await prev.delete()
+        except Exception:
+            pass
+    last_auto_post[chat_id] = sent
+
+
 async def _send_auto_post(context: ContextTypes.DEFAULT_TYPE):
-    """এই ঘণ্টার মেসেজটা সব পরিচিত গ্রুপে পোস্ট করো।"""
-    hour = datetime.now(DHAKA).hour
-    text = AUTO_POSTS[hour % len(AUTO_POSTS)]
+    """এই ৩০ মিনিটের লিংকটা সব পরিচিত গ্রুপে পোস্ট করো।"""
+    text = AUTO_POSTS[_auto_post_slot() % len(AUTO_POSTS)]
     for chat_id in list(known_groups):
         try:
-            await context.bot.send_message(chat_id=chat_id, text=text)
+            await _post_auto_link(context, chat_id, text)
         except Exception as e:
             logger.warning("auto post failed for %s: %s", chat_id, e)
 
 
 async def auto_post_job(context: ContextTypes.DEFAULT_TYPE):
-    """প্রতি ঘণ্টায় একবার অটো পোস্ট (৫ মিনিট পর পর যাচাই করে)।"""
-    global _last_post_hour
+    """প্রতি ৩০ মিনিটে একবার অটো পোস্ট (৫ মিনিট পর পর যাচাই করে)।"""
+    global _last_post_slot
     now = datetime.now(DHAKA)
-    hour = now.hour
-    if _last_post_hour is None:
-        # সার্ভার ঘুম থেকে উঠলেই এই যাচাই চলে। ঘণ্টার শুরুর দিকে
-        # (প্রথম ১০ মিনিটে) উঠলে এই ঘণ্টার পোস্টটা এখনই পাঠাও,
-        # নাহলে ঘুমের কারণে পোস্ট মিস হয়ে যাবে।
-        _last_post_hour = hour
-        if now.minute <= 10 and known_groups:
+    slot = _auto_post_slot(now)
+    if _last_post_slot is None:
+        # সার্ভার ঘুম থেকে উঠলেই এই যাচাই চলে। ৩০ মিনিটের ভাগের
+        # শুরুর দিকে (প্রথম ১০ মিনিটে) উঠলে এই ভাগের পোস্টটা
+        # এখনই পাঠাও, নাহলে ঘুমের কারণে পোস্ট মিস হয়ে যাবে।
+        _last_post_slot = slot
+        if now.minute % 30 <= 10 and known_groups:
             await _send_auto_post(context)
         return
-    if hour != _last_post_hour:
-        _last_post_hour = hour
+    if slot != _last_post_slot:
+        _last_post_slot = slot
         if known_groups:
             await _send_auto_post(context)
 
@@ -1152,9 +1164,8 @@ async def autopost_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_admin(update, update.effective_user.id):
         return
     known_groups.add(chat.id)
-    hour = datetime.now(DHAKA).hour
-    await context.bot.send_message(
-        chat_id=chat.id, text=AUTO_POSTS[hour % len(AUTO_POSTS)]
+    await _post_auto_link(
+        context, chat.id, AUTO_POSTS[_auto_post_slot() % len(AUTO_POSTS)]
     )
 
 
@@ -1204,9 +1215,13 @@ def main():
         MessageHandler(filters.COMMAND, delete_command_message), group=1
     )
 
-    # অটো পোস্টের যাচাই: ৫ মিনিট পর পর দেখবে নতুন ঘণ্টা শুরু হলো কিনা
+    # অটো পোস্টের যাচাই: ৫ মিনিট পর পর দেখবে নতুন ৩০ মিনিট শুরু হলো কিনা
     if app.job_queue:
         app.job_queue.run_repeating(auto_post_job, interval=300, first=30)
+    else:
+        logger.error("job-queue নেই! requirements.txt-এ "
+                     "python-telegram-bot[webhooks,job-queue] বসাও, "
+                     "নাহলে ৩০ মিনিটের অটো পোস্ট চলবে না।")
 
     if WEBHOOK_URL:
         # Render ফ্রি প্ল্যানে webhook — ২৪ ঘণ্টা চলবে
